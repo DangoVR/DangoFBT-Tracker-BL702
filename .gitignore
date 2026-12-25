@@ -1,0 +1,41 @@
+# Vendor trees and downloads: separate repos / large blobs, not workspace source
+/bouffalo_sdk/
+/bl_iot_sdk/
+/toolchain/
+/dl/
+/backup/
+/rom/
+
+# Build output
+/logs/
+build/
+build_*/
+build_out/
+*.log
+*.o
+*.obj
+*.elf
+*.map
+
+# Compiler side files dumped by -save-temps / -fstack-usage / -MD (a-<unit>, a-<unit>.{d,i,su})
+a-*
+
+.DS_Store
+__pycache__/
+*.pyc
+
+# Release packages, local state and hardware tool caches
+/dist/
+/.claude/
+/.venv/
+/.bouffalo_sdk.*/
+/.bl_iot_sdk.*/
+.env
+.env.*
+*.orig
+*.kicad_prl
+*.kicad_sch-bak
+*.kicad_pcb-bak
+*-backups/
+~*.lck
+_autosave-*

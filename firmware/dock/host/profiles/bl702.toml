@@ -1,0 +1,15 @@
+# DangoFBT-Tracker. Both lines idle high. Production orientation is SBU1 reset, SBU2 ISP.
+interface = "reset-isp"
+vio_mv = 2700
+# Only used by an explicit detect command. This resets the selected slots.
+detect_hold_ms = 10
+fast_max_us = 100
+slow_min_us = 250
+# Logical levels asserted low, then duration in ms. Last frame releases to idle.
+reset = [["reset", 10], ["idle", 50]]
+isp = [["reset", 10], ["both", 10], ["isp", 50]]
+app = [["idle", 5], ["reset", 10], ["idle", 50]]
+app_usb = [0x1209, 0x7692, "DangoFBT-Tracker"]
+# Installed firmware from before the product rename has the same VID and PID.
+app_usb_aliases = ["DangoFBT Tracker BL702"]
+isp_usb = [0xffff, 0xffff, "CDC Virtual ComPort"]

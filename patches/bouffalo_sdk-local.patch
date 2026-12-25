@@ -1,0 +1,433 @@
+diff --git a/drivers/lhal/src/bflb_usb_v1.c b/drivers/lhal/src/bflb_usb_v1.c
+index 9b15223..e34ae4c 100644
+--- a/drivers/lhal/src/bflb_usb_v1.c
++++ b/drivers/lhal/src/bflb_usb_v1.c
+@@ -69,6 +69,7 @@ struct bl_ep_state {
+     uint8_t ep_type;    /* Endpoint type */
+     uint8_t ep_stalled; /* Endpoint stall flag */
+     uint8_t ep_enable;  /* Endpoint enable */
++    volatile uint8_t armed; /* SlimeBL702: a transfer was started by software (EP1..7) */
+     uint8_t *xfer_buf;
+     uint32_t xfer_len;
+     uint32_t actual_xfer_len;
+@@ -82,6 +83,26 @@ struct bl_udc {
+ 
+ void USBD_IRQHandler(uint8_t busid);
+ 
++/* SlimeBL702: optional event trace (test app only; boot2/app builds leave it undefined). */
++#ifdef CONFIG_USB_V1_TRACE
++extern void usb_v1_trace(uint8_t tag, uint8_t ep, uint32_t a, uint32_t b);
++#define UTRACE(tag, ep, a, b) usb_v1_trace(tag, ep, a, b)
++#else
++#define UTRACE(tag, ep, a, b) ((void)0)
++#endif
++#define EPCFG(i)  getreg32(BFLB_USB_BASE + USB_EP1_CONFIG_OFFSET + 4 * ((i) - 1))
++#define EPFIFO(i) getreg32(BFLB_USB_BASE + USB_EP0_FIFO_STATUS_OFFSET + 0x10 * (i))
++
++/*
++ * SlimeBL702: EP0 waits that ran out, [0] SETUP_DONE with EP0 still armed, [1] EP0_OUT_DONE with EP0 still armed,
++ * [2] SETUP_DONE without an 8-byte packet, [3] bus resets, [4] EP0_OUT_DONE with more bytes than the transfer asked
++ * for. Diagnostics only (the app prints them).
++ */
++volatile uint32_t usb_v1_ep0_stat[5];
++/* SlimeBL702: EP1..7 stall/recovery counters: [0] set_stall, [1] clear_stall, [2] is_stalled, [3] out NAK while armed. */
++volatile uint32_t usb_v1_ep_stat[4];
++#define EP0_SPIN_MAX 2000u
++
+ void USBD_IRQ(int irq, void *arg)
+ {
+     USBD_IRQHandler(0);
+@@ -210,6 +231,19 @@ static void bflb_usb_ep_set_ready(uint8_t ep_idx)
+     }
+ }
+ 
++/*
++ * SlimeBL702: empty both FIFOs of an endpoint. A bus reset clears an endpoint's RDY flag but leaves its FIFOs alone,
++ * and nothing in this driver emptied them. A command block the host had sent while software was not reading, or a
++ * reply it never collected, was still there after re-enumeration and came out ahead of the next transfer: mass storage
++ * answered each command with the reply to the one before it, and the host gave up on the drive.
++ */
++static void bflb_usb_ep_fifo_clear(uint8_t ep_idx)
++{
++    uint32_t addr = BFLB_USB_BASE + USB_EP0_FIFO_CONFIG_OFFSET + 0x10 * ep_idx;
++
++    putreg32(getreg32(addr) | USB_EP0_TX_FIFO_CLR | USB_EP0_RX_FIFO_CLR, addr); /* both bits clear themselves */
++}
++
+ static uint16_t bflb_usb_get_rxcount(uint8_t ep_idx)
+ {
+     return (getreg32(BFLB_USB_BASE + USB_EP0_FIFO_STATUS_OFFSET + 0x10 * ep_idx) & USB_EP0_RX_FIFO_CNT_MASK) >> USB_EP0_RX_FIFO_CNT_SHIFT;
+@@ -350,7 +384,7 @@ int usbd_ep_open(uint8_t busid, const struct usb_endpoint_descriptor *ep)
+ 
+     uint8_t ep_idx = USB_EP_GET_IDX(ep_addr);
+ 
+-    if (ep_idx > USB_NUM_BIDIR_ENDPOINTS) {
++    if (ep_idx >= USB_NUM_BIDIR_ENDPOINTS) {
+         return -1;
+     }
+ 
+@@ -408,6 +442,11 @@ int usbd_ep_set_stall(uint8_t busid, const uint8_t ep)
+ 
+     uint8_t ep_idx = USB_EP_GET_IDX(ep);
+ 
++    (void)busid;
++    if (ep_idx >= USB_NUM_BIDIR_ENDPOINTS) {
++        return -1;
++    }
++
+     if (ep_idx == 0) {
+         regval = getreg32(BFLB_USB_BASE + USB_CONFIG_OFFSET);
+         regval |= USB_CR_USB_EP0_SW_RDY;
+@@ -417,9 +456,18 @@ int usbd_ep_set_stall(uint8_t busid, const uint8_t ep)
+         putreg32(regval, BFLB_USB_BASE + USB_CONFIG_OFFSET);
+ 
+     } else {
++        uintptr_t flags = bflb_irq_save();
++
++        usb_v1_ep_stat[0]++;
++        if (USB_EP_DIR_IS_OUT(ep)) {
++            g_bl_udc.out_ep[ep_idx].ep_stalled = 1U;
++        } else {
++            g_bl_udc.in_ep[ep_idx].ep_stalled = 1U;
++        }
+         regval = getreg32(BFLB_USB_BASE + USB_EP1_CONFIG_OFFSET + 4 * (ep_idx - 1));
+         regval |= USB_CR_EP1_STALL;
+         putreg32(regval, BFLB_USB_BASE + USB_EP1_CONFIG_OFFSET + 4 * (ep_idx - 1));
++        bflb_irq_restore(flags);
+     }
+ 
+     return 0;
+@@ -429,9 +477,44 @@ int usbd_ep_clear_stall(uint8_t busid, const uint8_t ep)
+ {
+     uint8_t ep_idx = USB_EP_GET_IDX(ep);
+ 
++    (void)busid;
++    if (ep_idx >= USB_NUM_BIDIR_ENDPOINTS) {
++        return -1;
++    }
++
+     if (ep_idx == 0) {
+     } else {
+-        bflb_usb_ep_set_ready(ep_idx);
++        uintptr_t flags = bflb_irq_save();
++
++        usb_v1_ep_stat[1]++;
++        g_bl_udc.in_ep[ep_idx].ep_stalled = 0U;
++        g_bl_udc.out_ep[ep_idx].ep_stalled = 0U;
++        /*
++         * SlimeBL702: only re-arm RDY if software already has an active transfer on this endpoint; otherwise clear
++         * STALL into NAK so an unarmed IN endpoint does not transmit a spurious ZLP and an unarmed OUT endpoint does
++         * not accept data without a buffer. Flush any stale FIFO bytes left behind by the halted transfer.
++         */
++        if (g_bl_udc.out_ep[ep_idx].ep_enable) {
++            bflb_usb_ep_fifo_clear(ep_idx);
++            if (g_bl_udc.out_ep[ep_idx].armed) {
++                g_bl_udc.out_ep[ep_idx].xfer_buf -= g_bl_udc.out_ep[ep_idx].actual_xfer_len;
++                g_bl_udc.out_ep[ep_idx].xfer_len += g_bl_udc.out_ep[ep_idx].actual_xfer_len;
++                g_bl_udc.out_ep[ep_idx].actual_xfer_len = 0;
++                bflb_usb_ep_set_ready(ep_idx);
++            } else {
++                bflb_usb_ep_set_nak(ep_idx);
++            }
++        } else if (g_bl_udc.in_ep[ep_idx].ep_enable) {
++            if (g_bl_udc.in_ep[ep_idx].armed) {
++                bflb_usb_ep_set_ready(ep_idx);
++            } else {
++                bflb_usb_ep_fifo_clear(ep_idx);
++                bflb_usb_ep_set_nak(ep_idx);
++            }
++        } else {
++            bflb_usb_ep_set_nak(ep_idx);
++        }
++        bflb_irq_restore(flags);
+     }
+ 
+     return 0;
+@@ -439,9 +522,40 @@ int usbd_ep_clear_stall(uint8_t busid, const uint8_t ep)
+ 
+ int usbd_ep_is_stalled(uint8_t busid, const uint8_t ep, uint8_t *stalled)
+ {
++    uint8_t ep_idx = USB_EP_GET_IDX(ep);
++
++    (void)busid;
++    if (!stalled || ep_idx >= USB_NUM_BIDIR_ENDPOINTS) {
++        return -1;
++    }
++
++    usb_v1_ep_stat[2]++;
++    if (ep_idx == 0) {
++        *stalled = (getreg32(BFLB_USB_BASE + USB_CONFIG_OFFSET) & USB_CR_USB_EP0_SW_STALL) ? 1U : 0U;
++    } else {
++        *stalled = (getreg32(BFLB_USB_BASE + USB_EP1_CONFIG_OFFSET + 4 * (ep_idx - 1)) & USB_CR_EP1_STALL) ? 1U : 0U;
++    }
++
+     return 0;
+ }
+ 
++/*
++ * SlimeBL702: hand a prepared transfer on EP1..7 to the controller. The interrupt handler takes a DONE on an armed
++ * endpoint whose RDY is clear as a completion, and the controller raises DONE for every packet it NAKs. `armed` used
++ * to be set first, RDY last. A NAK interrupt between the two completed a transfer that had not started, with the
++ * byte count of the one before. Mass storage starts its transfers from the main loop: it counted a 512-byte block the
++ * host had not sent, and the host waited 30 s on a write the board thought was over. The callers clear `armed`, set
++ * the transfer up, and both flags go up here with interrupts off.
++ */
++static void bflb_usb_ep_arm(uint8_t ep_idx, volatile uint8_t *armed)
++{
++    uintptr_t flags = bflb_irq_save();
++
++    bflb_usb_ep_set_ready(ep_idx);
++    *armed = 1;
++    bflb_irq_restore(flags);
++}
++
+ int usbd_ep_start_write(uint8_t busid, const uint8_t ep, const uint8_t *data, uint32_t data_len)
+ {
+     uint8_t ep_idx = USB_EP_GET_IDX(ep);
+@@ -454,6 +568,10 @@ int usbd_ep_start_write(uint8_t busid, const uint8_t ep, const uint8_t *data, ui
+         return -2;
+     }
+ 
++    if (ep_idx) {
++        UTRACE(5, ep_idx, data_len | (EPFIFO(ep_idx) << 16), EPCFG(ep_idx));
++        g_bl_udc.in_ep[ep_idx].armed = 0;
++    }
+     g_bl_udc.in_ep[ep_idx].xfer_buf = (uint8_t *)data;
+     g_bl_udc.in_ep[ep_idx].xfer_len = data_len;
+     g_bl_udc.in_ep[ep_idx].actual_xfer_len = 0;
+@@ -469,7 +587,11 @@ int usbd_ep_start_write(uint8_t busid, const uint8_t ep, const uint8_t *data, ui
+     }
+ 
+     bflb_usb_mem2fifo(ep_idx, g_bl_udc.in_ep[ep_idx].xfer_buf, data_len);
+-    bflb_usb_ep_set_ready(ep_idx);
++    if (ep_idx) {
++        bflb_usb_ep_arm(ep_idx, &g_bl_udc.in_ep[ep_idx].armed);
++    } else {
++        bflb_usb_ep_set_ready(0);
++    }
+ 
+     return 0;
+ }
+@@ -486,10 +608,18 @@ int usbd_ep_start_read(uint8_t busid, const uint8_t ep, uint8_t *data, uint32_t
+         return -2;
+     }
+ 
++    if (ep_idx) {
++        UTRACE(4, ep_idx, data_len | (EPFIFO(ep_idx) & 0xffff0000u), EPCFG(ep_idx));
++        g_bl_udc.out_ep[ep_idx].armed = 0;
++    }
+     g_bl_udc.out_ep[ep_idx].xfer_buf = (uint8_t *)data;
+     g_bl_udc.out_ep[ep_idx].xfer_len = data_len;
+     g_bl_udc.out_ep[ep_idx].actual_xfer_len = 0;
+-    bflb_usb_ep_set_ready(ep_idx);
++    if (ep_idx) {
++        bflb_usb_ep_arm(ep_idx, &g_bl_udc.out_ep[ep_idx].armed);
++    } else {
++        bflb_usb_ep_set_ready(0);
++    }
+ 
+     return 0;
+ }
+@@ -503,16 +633,36 @@ void USBD_IRQHandler(uint8_t busid)
+ 
+     intstatus = bflb_usb_get_intstatus();
+     bflb_usb_int_clear(intstatus);
++    UTRACE(1, 0, intstatus, getreg32(BFLB_USB_BASE + USB_INT_STS_OFFSET));
+ 
+     for (uint8_t ep_idx = 1; ep_idx < USB_NUM_BIDIR_ENDPOINTS; ep_idx++) {
+         if (intstatus & (1 << (9 + 2 * ep_idx))) {
++            /*
++             * SlimeBL702: the BL702 controller also raises EPx_DONE for transactions it NAKed
++             * while the endpoint was not armed (seen with macOS: the ZLP after a 64-byte OUT
++             * write, and host retries of the next packet before software re-armed OUT). Treating
++             * those as completions replayed stale data (actual_xfer_len of the previous packet)
++             * into the class driver and corrupted framing; on IN it could signal "sent" early.
++             * Only a DONE on an endpoint that software armed, and whose RDY has cleared, is real.
++             */
+             if (g_bl_udc.in_ep[ep_idx].ep_enable) {
++                uint32_t spin = 0;
++
++                UTRACE(2, ep_idx, g_bl_udc.in_ep[ep_idx].xfer_len | (EPFIFO(ep_idx) << 16), EPCFG(ep_idx));
++                while (g_bl_udc.in_ep[ep_idx].armed && bflb_usb_ep_isbusy(ep_idx) && spin < 2000) {
++                    spin++;
++                }
++                if (!g_bl_udc.in_ep[ep_idx].armed || bflb_usb_ep_isbusy(ep_idx)) {
++                    UTRACE(7, ep_idx, g_bl_udc.in_ep[ep_idx].armed, EPCFG(ep_idx));
++                    continue;
++                }
+                 tx_count = MIN(g_bl_udc.in_ep[ep_idx].xfer_len, g_bl_udc.in_ep[ep_idx].ep_mps);
+                 g_bl_udc.in_ep[ep_idx].xfer_buf += tx_count;
+                 g_bl_udc.in_ep[ep_idx].xfer_len -= tx_count;
+                 g_bl_udc.in_ep[ep_idx].actual_xfer_len += tx_count;
+ 
+                 if (g_bl_udc.in_ep[ep_idx].xfer_len == 0) {
++                    g_bl_udc.in_ep[ep_idx].armed = 0; /* before the callback: it may start a ZLP */
+                     usbd_event_ep_in_complete_handler(busid, ep_idx | 0x80, g_bl_udc.in_ep[ep_idx].actual_xfer_len);
+                 } else {
+                     tx_count = MIN(g_bl_udc.in_ep[ep_idx].xfer_len, g_bl_udc.in_ep[ep_idx].ep_mps);
+@@ -520,10 +670,27 @@ void USBD_IRQHandler(uint8_t busid)
+                     bflb_usb_ep_set_ready(ep_idx);
+                 }
+             } else {
+-                while (bflb_usb_ep_isbusy(ep_idx)) {
++                uint32_t spin = 0;
++
++                if (!g_bl_udc.out_ep[ep_idx].armed) {
++                    UTRACE(8, ep_idx, bflb_usb_get_rxcount(ep_idx), EPCFG(ep_idx));
++                    continue;
++                }
++                while (bflb_usb_ep_isbusy(ep_idx) && spin < 2000) {
++                    spin++;
++                }
++                if (bflb_usb_ep_isbusy(ep_idx)) {
++                    /* still armed and waiting for a packet: not a completion */
++                    usb_v1_ep_stat[3]++;
++                    UTRACE(9, ep_idx, bflb_usb_get_rxcount(ep_idx), EPCFG(ep_idx));
++                    continue;
+                 }
+ 
+                 rx_count = bflb_usb_get_rxcount(ep_idx);
++                UTRACE(3, ep_idx, rx_count | (g_bl_udc.out_ep[ep_idx].xfer_len << 16), EPCFG(ep_idx));
++                if (rx_count > g_bl_udc.out_ep[ep_idx].xfer_len) {
++                    rx_count = g_bl_udc.out_ep[ep_idx].xfer_len; /* never overrun the buffer */
++                }
+                 bflb_usb_fifo2mem(ep_idx, g_bl_udc.out_ep[ep_idx].xfer_buf, rx_count);
+ 
+                 g_bl_udc.out_ep[ep_idx].xfer_buf += rx_count;
+@@ -532,6 +699,7 @@ void USBD_IRQHandler(uint8_t busid)
+ 
+                 if ((rx_count < g_bl_udc.out_ep[ep_idx].ep_mps) ||
+                     (g_bl_udc.out_ep[ep_idx].xfer_len == 0)) {
++                    g_bl_udc.out_ep[ep_idx].armed = 0; /* before the callback: it may re-arm */
+                     usbd_event_ep_out_complete_handler(busid, ep_idx, g_bl_udc.out_ep[ep_idx].actual_xfer_len);
+                 } else {
+                     bflb_usb_ep_set_ready(ep_idx);
+@@ -541,16 +709,38 @@ void USBD_IRQHandler(uint8_t busid)
+     }
+ 
+     if (intstatus & USB_EP0_SETUP_DONE_INT) {
+-        while (bflb_usb_ep_isbusy(0)) {
++        /*
++         * SlimeBL702: this wait and the one under EP0_OUT_DONE had no bound. The controller also reports
++         * DONE for a transaction it did not take (see EPx above), and the EP0_IN_DONE branch re-arms EP0
++         * before EP0_OUT_DONE is looked at. EP0 then stays armed until the host sends its next packet. A host
++         * that had stopped talking to the device (failed enumeration, port being reset) left this handler
++         * spinning with every task starved: no radio, no USB, until the watchdog reset the board 30 s later,
++         * and again on the next boot. The wait is bounded; a DONE with EP0 still armed is not a completion.
++         */
++        uint32_t spin = 0;
++
++        while (bflb_usb_ep_isbusy(0) && spin < EP0_SPIN_MAX) {
++            spin++;
+         }
+-
+-        rx_count = bflb_usb_get_rxcount(0);
+-        if (rx_count != 8) {
+-            printf("setup fail\r\n");
+-            return;
++        if (bflb_usb_ep_isbusy(0)) {
++            /* Counted only. A SETUP is taken whether EP0 is armed or not, and EP0 may have been re-armed
++             * since (EP0_OUT_DONE of the status stage): the eight bytes in the FIFO are the test. */
++            usb_v1_ep0_stat[0]++;
++        }
++        if (bflb_usb_get_rxcount(0) != 8) {
++            /* No early return: RESET and REND of this status snapshot are already cleared and must still run.
++             * Whatever is in the FIFO is not a SETUP. Left there it would sit in front of every later SETUP
++             * until the next bus reset; emptied, the host's retry is read cleanly. */
++            uint32_t addr = BFLB_USB_BASE + USB_EP0_FIFO_CONFIG_OFFSET;
++
++            usb_v1_ep0_stat[2]++;
++            putreg32(getreg32(addr) | USB_EP0_RX_FIFO_CLR, addr);
++        } else {
++            bflb_usb_fifo2mem(0, (uint8_t *)&g_bl_udc.setup, 8);
++            UTRACE(6, 0, g_bl_udc.setup.bmRequestType | (g_bl_udc.setup.bRequest << 8) | (g_bl_udc.setup.wValue << 16),
++                   g_bl_udc.setup.wLength | (g_bl_udc.setup.wIndex << 16));
++            usbd_event_ep0_setup_complete_handler(busid, (uint8_t *)&g_bl_udc.setup);
+         }
+-        bflb_usb_fifo2mem(0, (uint8_t *)&g_bl_udc.setup, 8);
+-        usbd_event_ep0_setup_complete_handler(busid, (uint8_t *)&g_bl_udc.setup);
+     }
+     if (intstatus & USB_EP0_IN_DONE_INT) {
+         tx_count = MIN(g_bl_udc.in_ep[0].xfer_len, g_bl_udc.in_ep[0].ep_mps);
+@@ -569,28 +759,48 @@ void USBD_IRQHandler(uint8_t busid)
+         }
+     }
+     if (intstatus & USB_EP0_OUT_DONE_INT) {
+-        while (bflb_usb_ep_isbusy(0)) {
+-        }
++        uint32_t spin = 0;
+ 
+-        rx_count = bflb_usb_get_rxcount(0);
+-
+-        bflb_usb_fifo2mem(0, g_bl_udc.out_ep[0].xfer_buf, rx_count);
+-        g_bl_udc.out_ep[0].xfer_buf += rx_count;
+-        g_bl_udc.out_ep[0].xfer_len -= rx_count;
+-        g_bl_udc.out_ep[0].actual_xfer_len += rx_count;
++        while (bflb_usb_ep_isbusy(0) && spin < EP0_SPIN_MAX) {
++            spin++;
++        }
++        if (bflb_usb_ep_isbusy(0)) {
++            usb_v1_ep0_stat[1]++; /* still armed and waiting: the real completion raises its own interrupt */
++        } else {
++            rx_count = bflb_usb_get_rxcount(0);
++            if (rx_count > g_bl_udc.out_ep[0].xfer_len) {
++                /*
++                 * More than this transfer asked for: not ours (a SETUP that followed, or a packet after a bus
++                 * reset cleared the transfer). Taking part of it would leave a SETUP short of its eight bytes,
++                 * and completing would hand the core data the host never sent for this request. Leave every
++                 * byte: EP0_SETUP_DONE reads a SETUP, or empties the FIFO if it is anything else.
++                 */
++                usb_v1_ep0_stat[4]++;
++            } else {
++                bflb_usb_fifo2mem(0, g_bl_udc.out_ep[0].xfer_buf, rx_count);
++                g_bl_udc.out_ep[0].xfer_buf += rx_count;
++                g_bl_udc.out_ep[0].xfer_len -= rx_count;
++                g_bl_udc.out_ep[0].actual_xfer_len += rx_count;
+ 
+-        usbd_event_ep_out_complete_handler(busid, 0, g_bl_udc.out_ep[0].actual_xfer_len);
++                usbd_event_ep_out_complete_handler(busid, 0, g_bl_udc.out_ep[0].actual_xfer_len);
+ 
+-        if (rx_count == 0) {
+-            /* Out status, start reading setup */
+-            bflb_usb_ep_set_ready(0);
++                if (rx_count == 0) {
++                    /* Out status, start reading setup */
++                    bflb_usb_ep_set_ready(0);
++                }
++            }
+         }
+     }
+ 
+     if (intstatus & USB_RESET_INT) {
++        usb_v1_ep0_stat[3]++;
++        for (uint8_t ep_idx = 0; ep_idx < USB_NUM_BIDIR_ENDPOINTS; ep_idx++) {
++            bflb_usb_ep_fifo_clear(ep_idx);
++        }
+         arch_memset(&g_bl_udc, 0, sizeof(g_bl_udc));
+ 
+         regval = 0;
++        regval |= USB_CR_USB_RESET_EN; /* SlimeBL702: keep bus resets enabled, or a replug never re-enumerates */
+         regval |= USB_CR_EP0_SETUP_DONE_EN;
+         regval |= USB_CR_EP0_IN_DONE_EN;
+         regval |= USB_CR_EP0_OUT_DONE_EN;
+diff --git a/tools/bflb_tools/bouffalo_flash_cube/chips/bl702/eflash_loader/eflash_loader_cfg.conf b/tools/bflb_tools/bouffalo_flash_cube/chips/bl702/eflash_loader/eflash_loader_cfg.conf
+index fc9b09d..41c8ffe 100644
+--- a/tools/bflb_tools/bouffalo_flash_cube/chips/bl702/eflash_loader/eflash_loader_cfg.conf
++++ b/tools/bflb_tools/bouffalo_flash_cube/chips/bl702/eflash_loader/eflash_loader_cfg.conf
+@@ -34,14 +34,14 @@ erase = 1
+ local_log = false
+ #0:verify by calculating SHA256(xip), >0:read back verify and verify by calculating SHA256(sbus)
+ verify = 0
+-tx_size = 2056
++tx_size = 56
+ cpu_reset_after_load = false
+ #skip mode set first para is skip addr, second para is skip len
+ skip_mode = 0x0, 0x0
+ boot2_isp_mode = 0
+ isp_mode_speed = 2000000
+ isp_shakehand_timeout = 0
+-host_rx_timeout = 2
++host_rx_timeout = 8
+ 
+ [FLASH_CFG]
+ #timece: unit: ms; supports decimal and little-endian hex; empty uses the default flash parameter

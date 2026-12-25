@@ -1,0 +1,53 @@
+# Sipeed M0sense (BL702S, 512 KB flash): boot2 (USB IAP shim) + single FW slot.
+# Tables live at 0xE000 / 0xF000. Images: boot2 @0x0, FW @0x10000.
+[pt_table]
+address0 = 0xE000
+address1 = 0xF000
+
+[[pt_entry]]
+type = 16
+name = "Boot2"
+device = 0
+address0 = 0
+size0 = 0xE000
+address1 = 0
+size1 = 0
+len = 0
+header = 1
+security = 1
+
+[[pt_entry]]
+type = 0
+name = "FW"
+device = 0
+address0 = 0x10000
+size0 = 0x68000
+address1 = 0
+size1 = 0
+len = 0
+activeindex = 0
+age = 0
+
+[[pt_entry]]
+type = 2
+name = "PSM"
+device = 0
+address0 = 0x78000
+size0 = 0x7000
+address1 = 0
+size1 = 0
+len = 0
+activeindex = 0
+age = 0
+
+[[pt_entry]]
+type = 4
+name = "factory"
+device = 0
+address0 = 0x7F000
+size0 = 0x1000
+address1 = 0
+size1 = 0
+len = 0
+activeindex = 0
+age = 0

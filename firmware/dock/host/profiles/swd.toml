@@ -1,0 +1,3 @@
+# Example ONLY for targets wired SWCLK/SWDIO, with SWDIO pulled high and SWCLK low.
+interface = "swd"
+vio_mv = 2700

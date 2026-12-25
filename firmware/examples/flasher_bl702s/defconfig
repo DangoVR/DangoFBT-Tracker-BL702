@@ -1,0 +1,6 @@
+CONFIG_CHERRYUSB =y
+CONFIG_CHERRYUSB_DEVICE =y
+CONFIG_CHERRYUSB_DEVICE_CDC_ACM =y
+CONFIG_BFLB_LOG =n
+CONFIG_OVERRIDE_BOOT2FILE ="../../boot2/build_bl702s/build_out/boot2_isp_bl702.bin"
+CONFIG_OVERRIDE_PTFILE ="../../boards/m0sense/partition_cfg_512K.toml"
