@@ -41,13 +41,18 @@ void sensor_rest_detector_update_accel(struct sensor_rest_detector *state, const
  * Invalid evidence blocks entry but is not itself an exit condition. */
 void sensor_rest_detector_take(struct sensor_rest_detector *state, struct sensor_rest_evidence *evidence);
 
+struct motion_delta {
+	float vec2, w;
+};
+struct motion_delta sensor_motion_delta(const float a[4], const float b[4]);
+
 bool sensor_motion_is_quiet(
-	float lin_accel_ms2,
-	float quat_delta_rad,
+	float linear_squared,
+	struct motion_delta delta,
 	const struct sensor_rest_evidence *evidence);
 bool sensor_motion_is_active(
-	float lin_accel_ms2,
-	float quat_delta_rad,
+	float linear_squared,
+	struct motion_delta delta,
 	const struct sensor_rest_evidence *evidence);
 bool sensor_activity_score_update(
 	struct sensor_activity_score *state,

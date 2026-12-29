@@ -236,10 +236,10 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 	const uint16_t op = sensor_calibration_current_operation();
 	const struct led_token feedback = sensor_calibration_current_feedback();
 	int64_t last_motion_event = -1000;
-	float rawData[3];
-	float pre_acc[3] = {0};
 	struct accel_rest_state rest_state = {0};
 	struct sensor_accel_observation observation;
+	/* The observation that qualifies this pose stays fixed during capture. */
+	const float *pose = observation.v;
 	float rate = sensor_get_accel_odr() / CONFIG_SENSOR_ACCEL_OVERSAMPLING;
 	/* Allow three output periods and two polling intervals, up to the existing wait timeout. */
 	uint32_t max_gap_ms = isfinite(rate) && rate > 0.0f
@@ -283,29 +283,25 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 			}
 
 			watchdog_feed(WDT_CHANNEL_CALIBRATION); /* Serviced sample; no motion required. */
-			int rest = isAccRest(&observation, k_uptime_get_32(), max_gap_ms, THRESHOLD_ACC, &rest_state);
-			memcpy(rawData, observation.v, sizeof(rawData));
-			memcpy(pre_acc, rawData, sizeof(rawData));
-
-			if (rest == 1) {
+			if (isAccRest(&observation, k_uptime_get_32(), max_gap_ms, THRESHOLD_ACC, &rest_state)) {
 				// Device is stationary, now check if this pose is new
 				// Calculate current vector magnitude
 #if CONFIG_CMSIS_DSP
 				float norm_sq;
-				arm_dot_prod_f32(rawData, rawData, 3, &norm_sq);
+				arm_dot_prod_f32(pose, pose, 3, &norm_sq);
 				float norm;
 				arm_sqrt_f32(norm_sq, &norm);
 #else
-				float norm = sqrtf(rawData[0] * rawData[0] + rawData[1] * rawData[1] + rawData[2] * rawData[2]);
+				float norm = sqrtf(pose[0] * pose[0] + pose[1] * pose[1] + pose[2] * pose[2]);
 #endif
 				if (norm < 0.1f) {
 					continue; // Prevent division by zero (unlikely under gravity)
 				}
 
 				// Normalize current vector
-				float curr_dir_x = rawData[0] / norm;
-				float curr_dir_y = rawData[1] / norm;
-				float curr_dir_z = rawData[2] / norm;
+				float curr_dir_x = pose[0] / norm;
+				float curr_dir_y = pose[1] / norm;
+				float curr_dir_z = pose[2] / norm;
 
 				bool is_duplicate = false;
 				// Compare with historical data
@@ -360,6 +356,7 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 		sensor_calibration_stage(feedback, LED_COLLECT_STILL);
 		sensor_discard_pending_accel();
 
+		float rawData[3];
 		int sample_idx = 0;
 		while (sample_idx < SAMPLES_PER_ORIENTATION) {
 			if (sensor_wait_accel(rawData, K_MSEC(1000))) {
@@ -369,7 +366,7 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 			}
 
 			watchdog_feed(WDT_CHANNEL_CALIBRATION);
-			if (!v_epsilon(rawData, pre_acc, 0.03f)) {
+			if (!v_epsilon(rawData, pose, 0.03f)) {
 				LOG_INF("Motion detected during capture, retrying...");
 				int64_t now = k_uptime_get();
 				if (now - last_motion_event >= 1000) {
@@ -380,7 +377,6 @@ int sensor_calibration_collect_accel_poses(float a_inv[][3], int *captured_count
 				sample_idx = -1;
 				break;
 			}
-			memcpy(pre_acc, rawData, sizeof(rawData));
 
 			ellipsoid_add(&accel.fit, rawData, 1);
 			double x = rawData[0], y = rawData[1], z = rawData[2];

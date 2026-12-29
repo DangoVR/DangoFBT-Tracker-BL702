@@ -1,4 +1,3 @@
-/* Host: cc -Ifirmware/platform/include -std=c11 -O2 firmware/tests/pose_slot_test.c -lm -o /tmp/pose-test && /tmp/pose-test */
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -8,6 +7,7 @@
 #define CONFIG_SENSOR_USE_MAGNETOMETER 1
 #include "../fork/tracker/src/connection/connection.h"
 #include "zc_slot.h"
+#include "../fork/tracker/src/system/test_mode.h"
 static unsigned locked;
 static unsigned long zc_atomic_lock(void) { assert(!locked); return ++locked; }
 static void zc_atomic_unlock(unsigned long k) { assert(locked && k == 1); locked = 0; }
@@ -117,9 +117,9 @@ static void check_caps(void)
 }
 static void check_motion_gate(void)
 {
-	assert(pose_update_kind(identity, identity, false, 999, 1000) == POSE_IDLE);
+	assert(pose_update_kind(identity, identity, false, 499, NORMAL_POSE_HEARTBEAT_MS) == POSE_IDLE);
 	assert(pose_update_kind(identity, identity, false, 6, 0) == POSE_HEARTBEAT);
-	assert(pose_update_kind(identity, identity, false, 1000, 1000) == POSE_HEARTBEAT);
+	assert(pose_update_kind(identity, identity, false, 500, NORMAL_POSE_HEARTBEAT_MS) == POSE_HEARTBEAT);
 	assert(pose_update_kind(identity, identity, true, 0, 1000) == POSE_MOTION);
 	for (unsigned i = 0; i < 2; ++i) {
 		float threshold = i ? POSE_PRECISE_DOT : POSE_MOTION_DOT;
@@ -131,8 +131,41 @@ static void check_motion_gate(void)
 		}
 	}
 }
+static void check_info_schedule(void)
+{
+	struct info_schedule s = {.last_ms = UINT32_MAX - 70, .burst = INFO_BURST_COUNT};
+	for (unsigned i = 0; i < 5; ++i) {
+		assert(info_delay(&s, s.last_ms + 149) == 1);
+		assert(!info_delay(&s, s.last_ms + 150));
+		assert(!info_delay(&s, s.last_ms + 160));
+		info_sent(&s, s.last_ms + 160);
+	}
+	for (unsigned i = 0; i < 20; ++i) {
+		assert(info_delay(&s, s.last_ms + 999) == 1);
+		assert(!info_delay(&s, s.last_ms + 1000));
+		info_sent(&s, s.last_ms + 1000);
+	}
+	s.burst = INFO_BURST_COUNT;
+	assert(!info_delay(&s, s.last_ms + 250));
+}
+
+static void check_invalid_vectors(void)
+{
+	sensor_data_capture_t s = {0};
+	const float bad[] = {NAN, 0, INFINITY};
+	assert(!pose_publish(&s, NULL, NULL, false, bad, 0));
+	assert(!s.m_generation && !s.pending);
+	assert(pose_publish(&s, qa, bad, false, mag, 1));
+	assert(!memcmp(s.a, zero, sizeof(zero)) && !memcmp(s.m, mag, sizeof(mag)));
+	assert(!pose_publish(&s, qa, acc, true, bad, 2));
+	assert(s.m_generation == 1 && s.qa_generation == 2);
+	assert(!memcmp(s.a, acc, sizeof(acc)) && !memcmp(s.m, mag, sizeof(mag)));
+}
+
 int main(void)
 {
+	check_invalid_vectors();
+	check_info_schedule();
 	check_motion_gate();
 	check_slot();
 	check_caps();

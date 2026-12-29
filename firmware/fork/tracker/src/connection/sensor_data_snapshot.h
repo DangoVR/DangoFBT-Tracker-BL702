@@ -33,6 +33,12 @@ typedef struct {
 static inline bool pose_publish(sensor_data_capture_t *s, const float *q, const float *a,
                                 bool precise, const float *m, uint32_t now_us)
 {
+	static const float zero[3] = {0};
+	if (q && !v_finite(a, 3)) a = zero;
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	if (m && !v_finite(m, 3)) m = NULL;
+#endif
+	if (!q && !m) return false;
 	unsigned long irq = zc_atomic_lock();
 	uint8_t previous = s->pending, bits = previous;
 	if (q) {
@@ -90,6 +96,27 @@ static inline int pose_submit_frame(const struct zc_tx_plan *p, const uint8_t *b
 	int err = zc_tx_submit(p, bytes, n);
 	if (!err && streams) pose_commit(s, sent, streams);
 	return err;
+}
+
+/* One connection-thread owner. Only accepted INFO records consume the burst;
+ * a compact pose carries a battery reading but not the board and sensor IDs. */
+#define INFO_BURST_COUNT 5
+struct info_schedule {
+	uint32_t last_ms;
+	uint8_t burst;
+};
+
+static inline uint32_t info_delay(const struct info_schedule *s, uint32_t now)
+{
+	uint32_t interval = s->burst ? 150 : 1000;
+	uint32_t elapsed = now - s->last_ms;
+	return elapsed >= interval ? 0 : interval - elapsed;
+}
+
+static inline void info_sent(struct info_schedule *s, uint32_t now)
+{
+	s->last_ms = now;
+	if (s->burst) s->burst--;
 }
 
 /* Build in composite layout. A single record can also use the 17-byte

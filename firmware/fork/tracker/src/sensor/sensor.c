@@ -45,6 +45,7 @@
 #include "calibration/tcal_heated.h"
 #endif
 #include "motion_state.h"
+#include "sensor_timing.h"
 #include "zephyr/logging/log.h"
 #include <errno.h>
 #include <zephyr/sys/reboot.h>
@@ -721,35 +722,12 @@ static bool sensor_motion_frame_current(uint32_t epoch)
 	return !atomic_get(&main_suspended) && epoch == tracker_events_sensor_epoch();
 }
 
-static uint32_t sensor_motion_freshness_ms(float period_s)
-{
-	/* Two effective fusion/merge periods or two configured loop intervals,
-	 * whichever is slower, plus the existing 10ms missed-IRQ polling slack.
-	 * Clock: observed k_uptime_get() milliseconds, not nominal sample time.
-	 * This admits 33/100ms batching and short lower-ODR holds without allowing
-	 * a stopped channel to refresh itself from the other channel's samples. */
-	if (!v_finite(&period_s, 1) || period_s <= 0.0f) {
-		return 0;
-	}
-	return (uint32_t)ceilf(2000.0f * fmaxf(period_s, sensor_update_time_ms / 1000.0f)) + 10;
-}
+static uint32_t gyro_freshness_ms, accel_freshness_ms;
 
-static uint32_t sensor_motion_gyro_freshness_ms(void)
+static void sensor_motion_set_periods(struct fusion_periods periods)
 {
-#if CONFIG_SENSOR_GYRO_OVERSAMPLING > 1
-	return sensor_motion_freshness_ms(gyro_effective_time);
-#else
-	return sensor_motion_freshness_ms(gyro_actual_time);
-#endif
-}
-
-static uint32_t sensor_motion_accel_freshness_ms(void)
-{
-#if CONFIG_SENSOR_ACCEL_OVERSAMPLING > 1
-	return sensor_motion_freshness_ms(accel_effective_time);
-#else
-	return sensor_motion_freshness_ms(accel_actual_time);
-#endif
+	gyro_freshness_ms = sensor_motion_freshness_ms(periods.gyro, sensor_update_time_ms);
+	accel_freshness_ms = sensor_motion_freshness_ms(periods.accel, sensor_update_time_ms);
 }
 
 static bool sensor_motion_channel_expired(int64_t at, int64_t now, uint32_t limit)
@@ -761,24 +739,13 @@ static void sensor_motion_prepare(uint32_t epoch, int64_t now)
 {
 	if (!sensor_motion_state.epoch_valid || sensor_motion_state.epoch != epoch
 		|| !sensor_motion_frame_current(epoch)
-		|| sensor_motion_channel_expired(sensor_motion_state.gyro_ms, now, sensor_motion_gyro_freshness_ms())
-		|| sensor_motion_channel_expired(sensor_motion_state.accel_ms, now, sensor_motion_accel_freshness_ms())) {
+		|| sensor_motion_channel_expired(sensor_motion_state.gyro_ms, now, gyro_freshness_ms)
+		|| sensor_motion_channel_expired(sensor_motion_state.accel_ms, now, accel_freshness_ms)) {
 		sensor_motion_reset();
 		sensor_motion_state.epoch = epoch;
 		sensor_motion_state.epoch_valid = true;
 	}
 	sensor_motion_state.frame_invalid = false;
-}
-
-static float sensor_motion_quat_angle(const float a[4], const float b[4])
-{
-	/* Vector of conj(a)*b keeps sub-milliradian rotations that acos(dot)
-	 * loses in float at a 6ms cadence. abs(scalar) identifies q and -q. */
-	float x = a[0]*b[1] - a[1]*b[0] - a[2]*b[3] + a[3]*b[2];
-	float y = a[0]*b[2] + a[1]*b[3] - a[2]*b[0] - a[3]*b[1];
-	float z = a[0]*b[3] - a[1]*b[2] + a[2]*b[1] - a[3]*b[0];
-	float w = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
-	return 2.0f * atan2f(sqrtf(x*x + y*y + z*z), fabsf(w));
 }
 
 /* current_q has been validated and normalized once by the publisher. */
@@ -806,8 +773,8 @@ static bool sensor_motion_observe(
 	sensor_motion_state.frame_ms = now;
 	bool known = sensor_motion_state.gyro_ms >= 0 && sensor_motion_state.accel_ms >= 0
 		&& evidence.accel_valid
-		&& !sensor_motion_channel_expired(sensor_motion_state.gyro_ms, now, sensor_motion_gyro_freshness_ms())
-		&& !sensor_motion_channel_expired(sensor_motion_state.accel_ms, now, sensor_motion_accel_freshness_ms());
+		&& !sensor_motion_channel_expired(sensor_motion_state.gyro_ms, now, gyro_freshness_ms)
+		&& !sensor_motion_channel_expired(sensor_motion_state.accel_ms, now, accel_freshness_ms);
 	if (!known) {
 		sensor_motion_state.initialized = sensor_motion_state.resting = sensor_motion_state.previous_valid = false;
 		sensor_motion_state.quiet_ms = sensor_motion_state.motion_ms = 0;
@@ -825,7 +792,7 @@ static bool sensor_motion_observe(
 		sensor_motion_reset();
 		return false;
 	}
-	*linear = sqrtf(squared);
+
 	if (!sensor_motion_state.initialized) {
 		memcpy(sensor_motion_state.reference_q, current_q, sizeof(sensor_motion_state.reference_q));
 		sensor_motion_state.initialized = true;
@@ -836,7 +803,9 @@ static bool sensor_motion_observe(
 		/* Activity alone uses a >=100ms net-angle window: frame-to-frame
 		 * quaternion noise must not amplify into meaningful movement. */
 		if (sensor_motion_state.previous_valid && now - sensor_motion_state.previous_ms >= 100) {
-			*speed = sensor_motion_quat_angle(sensor_motion_state.previous_q, current_q)
+			struct motion_delta d = sensor_motion_delta(sensor_motion_state.previous_q, current_q);
+			*linear = sqrtf(squared);
+			*speed = 2.0f * atan2f(sqrtf(d.vec2), fabsf(d.w))
 				* (180000.0f / (float)M_PI) / (float)(now - sensor_motion_state.previous_ms);
 			sensor_motion_state.previous_valid = false;
 		}
@@ -847,10 +816,10 @@ static bool sensor_motion_observe(
 		}
 	}
 #endif
-	float angle = sensor_motion_quat_angle(sensor_motion_state.reference_q, current_q);
+	struct motion_delta delta = sensor_motion_delta(sensor_motion_state.reference_q, current_q);
 	uint32_t dt = elapsed > 0 ? (uint32_t)elapsed : 0;
 	if (sensor_motion_state.resting) {
-		if (sensor_motion_is_active(*linear, angle, &evidence)) {
+		if (sensor_motion_is_active(squared, delta, &evidence)) {
 			/* Start the high-threshold dwell at this observation. */
 			if (sensor_motion_state.motion_ms == 0) sensor_motion_state.motion_ms = 1;
 			else sensor_motion_state.motion_ms += dt;
@@ -862,7 +831,7 @@ static bool sensor_motion_observe(
 		} else {
 			sensor_motion_state.motion_ms = 0;
 		}
-	} else if (sensor_motion_is_quiet(*linear, angle, &evidence)) {
+	} else if (sensor_motion_is_quiet(squared, delta, &evidence)) {
 		if (sensor_motion_state.quiet_ms == 0) sensor_motion_state.quiet_ms = 1;
 		else sensor_motion_state.quiet_ms += dt;
 		if (sensor_motion_state.quiet_ms > SENSOR_REST_ENTER_STABLE_MS) {
@@ -1706,7 +1675,7 @@ int sensor_set_mag_enabled(bool enabled)
 	if ((sensor_sensor_init && main_ok ? mag_enabled : retained->mag_enabled) == enabled) {
 		LOG_INF("Magnetometer already %s", enabled ? "enabled" : "disabled");
 		int storage_err = atomic_get(&mag_persistence_error);
-		if (enabled && (!mag_available || !main_ok || !sensor_sensor_init || main_suspended)) {
+		if (enabled && (!mag_available || !main_ok || !sensor_sensor_init || main_imu_is_suspended())) {
 			led_request_event(LED_OWNER_MAG, led_request_id(), led_event_id(), LED_PARTIAL);
 			return storage_err;
 		}
@@ -1943,7 +1912,8 @@ static void set_update_time_ms(int time_ms)
 	);
 	sensor_imu->setup_DRDY(setup_threshold); // do not need to reset pin config
 #endif
-	sensor_update_time_ms = time_ms; // TODO: terrible naming
+	sensor_update_time_ms = time_ms;
+	sensor_motion_set_periods(sensor_fusion_periods());
 }
 
 /* FIFO watermark INT wakeup. A counting semaphore cannot lose a wakeup
@@ -2158,6 +2128,7 @@ static void sensor_update_sensor_state(bool resting)
 static int sensor_init(void)
 {
 	sys_cancel_WOM();
+	last_temp_time = -1000;
 	tracker_events_sensor_invalidate(TRACKER_REST_INITIALIZING);
 	tracker_events_notify();
 	int err;
@@ -2294,6 +2265,7 @@ static int sensor_init(void)
 	}
 #endif
 	struct fusion_periods periods = sensor_fusion_periods();
+	sensor_motion_set_periods(periods);
 	if (retained->fusion_id == fusion_id) // Check if the retained fusion data is valid and matches the selected fusion
 	{                                     // Load state if the data is valid (fusion was initialized before)
 		sensor_fusion->load(retained->fusion_data, periods.gyro, periods.accel, periods.mag);
@@ -2671,9 +2643,6 @@ static void feed_gyro_sample(
 		sensor_reject_gyro_sample();
 		return;
 	}
-	if (raw_g[0] == 0.0f && raw_g[1] == 0.0f && raw_g[2] == 0.0f) {
-		return;
-	}
 #if DEBUG
 	if (valid_acquisition) {
 		total_gyro_samples++;
@@ -2920,15 +2889,15 @@ static void sensor_loop_read_temperature(
 	}
 #endif
 #else
-	// Read IMU temperature after FIFO read so FIFO-backed drivers can reuse it.
-	temp = sensor_imu->temp_read(); // TODO: use as calibration data
-	last_temp_time = k_uptime_get();
-	connection_update_sensor_temp(temp);
+	if (sensor_poll_temperature(k_uptime_get(), sensor_imu->temp_read, &last_temp_time, &temp)) {
+		connection_update_sensor_temp(temp);
+	}
 #endif
 #if CONFIG_SENSOR_TCAL_HEATED
 	sensor_tcal_heated_update(heated_resting);
 #endif
 
+#if CONFIG_CONNECTION_RAW_COLLECTION || CONFIG_SENSOR_VQF_ADAPTIVE_BIAS
 	frame->raw_collect_temp_c = NAN;
 	int64_t temp_age_ms = k_uptime_get() - last_temp_time;
 #if CONFIG_SENSOR_USE_TCAL
@@ -2939,6 +2908,7 @@ static void sensor_loop_read_temperature(
 	if (last_temp_time >= 0 && temp_age_ms <= 1000) {
 		frame->raw_collect_temp_c = temp;
 	}
+#endif
 #endif
 }
 
@@ -3115,34 +3085,37 @@ static void sensor_loop_process_fifo(sensor_loop_frame_t *frame)
 #define ZC_TPS() ({ uint32_t c_; __asm__ volatile("csrr %0, mcycle" : "=r"(c_)); c_; })
 		uint32_t zc_t0 = ZC_TPS();
 #endif
-		if (sensor_imu->fifo_process(i, rawData, raw_a, raw_g)) {
+		int channels = sensor_imu->fifo_process(i, rawData, raw_a, raw_g);
+		if (channels <= 0) {
 			continue; // No sample: includes benign metadata/empty/unsupported records.
 		}
 
 #if CONFIG_CONNECTION_RAW_COLLECTION
-		sensor_raw_collection_on_sample(raw_a, raw_g, frame->raw_collect_temp_c, frame->dc_active);
+		sensor_raw_collection_on_sample(raw_a, raw_g, channels, frame->raw_collect_temp_c, frame->dc_active);
 #endif
 
-		sensor_diagnostics_on_decoded_gyro(raw_g);
+		if (channels & SENSOR_FIFO_GYRO) sensor_diagnostics_on_decoded_gyro(raw_g);
 #if ZC_PATH_DIAG
 		uint32_t zc_t1 = ZC_TPS();
 		zc_tp_cyc[9] += zc_t1 - zc_t0; zc_tp_n[9]++;
 #endif
 
-		feed_gyro_sample(
-			raw_g,
-			&frame->g_count
+		if (channels & SENSOR_FIFO_GYRO) {
+			feed_gyro_sample(
+				raw_g,
+				&frame->g_count
 #if DEBUG
-			,
-			frame->valid_acquisition
+				,
+				frame->valid_acquisition
 #endif
-		);
+			);
+		}
 
 #if ZC_PATH_DIAG
 		uint32_t zc_t2 = ZC_TPS();
 		zc_tp_cyc[10] += zc_t2 - zc_t1; zc_tp_n[10]++;
 #endif
-		if (raw_a[0] != 0 || raw_a[1] != 0 || raw_a[2] != 0) {
+		if (channels & SENSOR_FIFO_ACCEL) {
 			feed_accel_sample(
 				raw_a,
 				frame->a_sum,
@@ -3224,6 +3197,7 @@ static void sensor_loop_process_mag(sensor_loop_frame_t *frame)
 }
 #endif
 
+#if DEBUG
 static bool sensor_sample_count_unexpected(int actual, float expected)
 {
 	if (actual == 0) {
@@ -3233,6 +3207,7 @@ static bool sensor_sample_count_unexpected(int actual, float expected)
 	int max_expected = (int)(expected + 0.99f);
 	return actual < min_expected - 1 || actual > max_expected + 1;
 }
+#endif
 
 static void sensor_loop_check_packets(sensor_loop_frame_t *frame, int64_t time_begin)
 {
@@ -3285,6 +3260,7 @@ static void sensor_loop_check_packets(sensor_loop_frame_t *frame, int64_t time_b
 	}
 	sensor_int_during_loop = false;
 
+#if DEBUG
 	// Check if expected number of timesteps when using FIFO threshold
 	// When accel and gyro have different ODRs, check them separately based on their expected rates
 	// The FIFO threshold is calculated based on the faster sensor, which determines interrupt timing
@@ -3345,6 +3321,9 @@ static void sensor_loop_check_packets(sensor_loop_frame_t *frame, int64_t time_b
 		}
 #endif
 	}
+#else
+	ARG_UNUSED(time_begin);
+#endif
 }
 
 static void sensor_loop_publish(sensor_loop_frame_t *frame)
@@ -3376,7 +3355,7 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 
 	// Get linear acceleration
 	float lin_a[3] = {0};
-	if (valid_q && v_diff_mag(sensor_loop_avg_a, lin_a) != 0) {
+	if (valid_q && (sensor_loop_avg_a[0] != 0 || sensor_loop_avg_a[1] != 0 || sensor_loop_avg_a[2] != 0)) {
 		a_to_lin_a(q, sensor_loop_avg_a, lin_a);
 	}
 
@@ -3427,7 +3406,9 @@ static void sensor_loop_publish(sensor_loop_frame_t *frame)
 #endif
 		return;
 	}
-	atomic_set(&output_ready, v_finite(lin_a, 3));
+	bool valid_accel = v_finite(lin_a, 3);
+	atomic_set(&output_ready, valid_accel);
+	if (!valid_accel) memset(lin_a, 0, sizeof(lin_a));
 
 	sensor_diagnostics_output(q, lin_a, sensor_loop_avg_a, temp, sensor_get_mag_enabled());
 
@@ -3922,6 +3903,10 @@ void main_imu_resume(void)
 		k_mutex_unlock(&sensor_lifecycle_lock);
 		return;
 	}
+#if CONFIG_SENSOR_USE_MAGNETOMETER
+	/* The first resumed magnetic correction must not integrate suspended time. */
+	last_mag_fusion_ticks = 0;
+#endif
 	tracker_events_sensor_invalidate(TRACKER_REST_INITIALIZING);
 	tracker_events_notify();
 	if (sensor_thread_role == SENSOR_THREAD_LOOP) {

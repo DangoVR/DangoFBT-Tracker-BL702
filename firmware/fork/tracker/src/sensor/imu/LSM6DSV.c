@@ -422,7 +422,8 @@ int lsm_update_odr(float accel_period_s, float gyro_period_s, float *accel_actua
 	} else if (gyro_period_s == INFINITY) // sleep
 	{
 		gyro_mode = OP_MODE_G_SLEEP;
-		gyro_odr_bits = last_gyro_odr; // using last ODR
+		// ODR_OFF powers down even in sleep mode; 0xff is the reset sentinel.
+		gyro_odr_bits = last_gyro_odr >= ODR_7_5Hz && last_gyro_odr <= ODR_7_68kHz ? last_gyro_odr : ODR_7_5Hz;
 		gyro_period_s = 0;
 	} else {
 		gyro_mode = OP_MODE_G_HP;
@@ -447,7 +448,7 @@ int lsm_update_odr(float accel_period_s, float gyro_period_s, float *accel_actua
 
 	uint8_t ctrl1_config = accel_mode << 4 | accel_odr_bits;
 	uint8_t ctrl2_config = gyro_mode << 4 | gyro_odr_bits;
-	uint8_t fifo_ctrl3_config = accel_odr_bits | (gyro_odr_bits << 4);
+	uint8_t fifo_ctrl3_config = accel_odr_bits | (gyro_mode == OP_MODE_G_SLEEP ? 0 : gyro_odr_bits << 4);
 
 	LOG_INF(
 		"CTRL1 write=0x%02X (OP_MODE_XL=%d, ODR_XL=%d), CTRL2 write=0x%02X (OP_MODE_G=%d, ODR_G=%d)",
@@ -532,7 +533,7 @@ uint16_t lsm_fifo_read(uint8_t *data, uint16_t capacity_bytes)
 		return 0;
 	}
 
-	// Read the bounded packet batch through the configured SSI transport.
+	// BL702S SPI can drain the whole packet-aligned prefix under one CS assertion.
 	uint16_t bytes_to_read = packet_count * PACKET_SIZE;
 	err = ssi_burst_read(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_FIFO_DATA_OUT_TAG, data, bytes_to_read);
 	if (err) {
@@ -606,17 +607,17 @@ int lsm_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 	case LSM6DSV_TAG_ACCEL_NC:
 		lsm_unknown_tag_count = 0;
 		lsm_decode_accel(&packet[1], chip_who_am_i, accel_sensitivity, a);
-		return 0;
+		return SENSOR_FIFO_ACCEL;
 
 	case LSM6DSV_TAG_GYRO_NC:
 		lsm_unknown_tag_count = 0;
 		lsm_decode_gyro(&packet[1], gyro_sensitivity, g);
-		return 0;
+		return SENSOR_FIFO_GYRO;
 
 	case LSM6DSV_TAG_FIFO_EMPTY:
 		// FIFO empty marker - skip silently
 		lsm_unknown_tag_count = 0;
-		return 1;
+		return 0;
 
 	case LSM6DSV_TAG_TEMP:
 	case LSM6DSV_TAG_TIMESTAMP:
@@ -628,7 +629,7 @@ int lsm_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 	case LSM6DSV_TAG_SENSORHUB_NACK:
 		// Known non-sensor data tags - skip
 		lsm_unknown_tag_count = 0;
-		return 1;
+		return 0;
 
 	default:
 		// Unknown or unsupported tag (compressed data, SFLP, etc.)
@@ -637,7 +638,7 @@ int lsm_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 		if (lsm_unknown_tag_count >= LSM6DSV_UNKNOWN_TAG_RESYNC_THRESHOLD) {
 			lsm_fifo_resync("consecutive unknown FIFO tags");
 		}
-		return 1;
+		return 0;
 	}
 }
 
@@ -681,11 +682,14 @@ float lsm_temp_read(void)
 
 uint8_t lsm_setup_DRDY(uint16_t threshold)
 {
+	// Count the fastest active FIFO stream, not the gyro's standby ODR.
+	uint8_t gyro_odr = last_gyro_mode == OP_MODE_G_HP ? last_gyro_odr : ODR_OFF;
+	if (!last_accel_odr && !gyro_odr) {
+		ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_INT1_CTRL, 0);
+		return 0;
+	}
 	uint8_t buf[2];
-	buf[0] = ((threshold >> 8) & 0x03)
-		   | (last_gyro_odr > last_accel_odr
-				  ? 0x20
-				  : 0x00); // use gyro for BDR if gyro rate is higher // NOTE: using 0x03 for DSV, but DSO allows 0x07
+	buf[0] = ((threshold >> 8) & 0x03) | (gyro_odr > last_accel_odr ? 0x20 : 0);
 	buf[1] = threshold & 0xFF;
 	ssi_burst_write(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_COUNTER_BDR_REG1, buf, 2);
 	ssi_reg_write_byte(SENSOR_INTERFACE_DEV_IMU, LSM6DSV_INT1_CTRL, 0x40); // COUNTER_BDR interrupt

@@ -20,7 +20,7 @@ struct spi_dt_spec *sensor_interface_dev_spi[SENSOR_INTERFACE_DEV_COUNT];
 struct i2c_dt_spec *sensor_interface_dev_i2c[SENSOR_INTERFACE_DEV_COUNT];
 enum sensor_interface_spec sensor_interface_dev_spec[SENSOR_INTERFACE_DEV_COUNT];
 
-uint32_t sensor_interface_dev_spi_dummy_reads[SENSOR_INTERFACE_DEV_COUNT] = {0};
+static uint32_t sensor_interface_dev_spi_dummy_reads[SENSOR_INTERFACE_DEV_COUNT];
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 uint8_t ext_addr = 0x00;
@@ -87,14 +87,8 @@ static int ssi_report_error(enum sensor_interface_dev dev, const char *operation
 	return err;
 }
 
-// TODO: only one active spi transaction at a time
-// TODO: spi burst read multiple buffers
-
-uint8_t rx_tmp[8] = {0};
-struct spi_buf tx_bufs[2];
-struct spi_buf_set tx = {.buffers = tx_bufs, .count = 1};
-struct spi_buf rx_bufs[2];
-struct spi_buf_set rx = {.buffers = rx_bufs, .count = 2};
+#define SPI_PREFIX_MAX 8U
+#define SPI_COALESCE_MAX 24U
 
 #if CONFIG_SENSOR_USE_MAGNETOMETER
 // TODO: also keep reference to sensor device drivers (such as for ext mag)
@@ -221,6 +215,8 @@ int sensor_interface_spi_configure(enum sensor_interface_dev dev, uint32_t frequ
 {
 	if (sensor_interface_dev_spec[dev] != SENSOR_INTERFACE_SPEC_SPI)
 		return -1; // no spi device registered
+	if (dummy_reads > SPI_PREFIX_MAX)
+		return -EMSGSIZE;
 #if DT_NODE_HAS_COMPAT(DT_BUS(DT_NODELABEL(imu_spi)), zephyr_spi_bitbang)
 	/* Unlike nrfx SPIM, bitbang does not enforce a controller frequency cap. */
 	if (dev == SENSOR_INTERFACE_DEV_IMU)
@@ -277,10 +273,9 @@ static int ssi_write_unreported(enum sensor_interface_dev dev, const uint8_t *bu
 {
 	switch (sensor_interface_dev_spec[dev])
 	{
-	case SENSOR_INTERFACE_SPEC_SPI:
-		tx_bufs[0].buf = (void *)buf;
-		tx_bufs[0].len = num_bytes;
-		tx.count = 1;
+	case SENSOR_INTERFACE_SPEC_SPI: {
+		struct spi_buf tx_buf = {.buf = (void *)buf, .len = num_bytes};
+		const struct spi_buf_set tx = {.buffers = &tx_buf, .count = 1};
 #if DEBUG
 		LOG_DBG("ssi_write: dev=%d, num_bytes=%zu", dev, num_bytes);
 		LOG_HEXDUMP_DBG(buf, num_bytes, "ssi_write: buf");
@@ -297,6 +292,7 @@ static int ssi_write_unreported(enum sensor_interface_dev dev, const uint8_t *bu
 #else
 		return spi_transceive_dt(sensor_interface_dev_spi[dev], &tx, NULL);
 #endif
+	}
 	case SENSOR_INTERFACE_SPEC_I2C:
 		return i2c_write_dt(sensor_interface_dev_i2c[dev], buf, num_bytes);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -321,13 +317,13 @@ static int ssi_read_unreported(enum sensor_interface_dev dev, uint8_t *buf, uint
 {
 	switch (sensor_interface_dev_spec[dev])
 	{
-	case SENSOR_INTERFACE_SPEC_SPI:
-		// TODO: this may be zero!
-		rx_bufs[0].buf = rx_tmp;
-		rx_bufs[0].len = sensor_interface_dev_spi_dummy_reads[dev];
-		rx_bufs[1].buf = buf;
-		rx_bufs[1].len = num_bytes;
-		rx.count = 2;
+	case SENSOR_INTERFACE_SPEC_SPI: {
+		uint8_t rx_tmp[SPI_PREFIX_MAX];
+		struct spi_buf rx_bufs[] = {
+			{.buf = rx_tmp, .len = sensor_interface_dev_spi_dummy_reads[dev]},
+			{.buf = buf, .len = num_bytes},
+		};
+		const struct spi_buf_set rx = {.buffers = rx_bufs, .count = 2};
 #if DEBUG
 		LOG_DBG("ssi_read: dev=%d, num_bytes=%zu", dev, num_bytes);
 		int err = spi_transceive_dt(sensor_interface_dev_spi[dev], NULL, &rx);
@@ -345,6 +341,7 @@ static int ssi_read_unreported(enum sensor_interface_dev dev, uint8_t *buf, uint
 #else
 		return spi_transceive_dt(sensor_interface_dev_spi[dev], NULL, &rx);
 #endif
+	}
 	case SENSOR_INTERFACE_SPEC_I2C:
 		return i2c_read_dt(sensor_interface_dev_i2c[dev], buf, num_bytes);
 	default:
@@ -360,18 +357,40 @@ int ssi_read(enum sensor_interface_dev dev, uint8_t *buf, uint32_t num_bytes)
 
 static int ssi_write_read_unreported(enum sensor_interface_dev dev, const void *write_buf, size_t num_write, void *read_buf, size_t num_read)
 {
-	// TODO: is separate read/write better for spi?
 	switch (sensor_interface_dev_spec[dev])
 	{
-	case SENSOR_INTERFACE_SPEC_SPI:
-		tx_bufs[0].buf = (void *)write_buf;
-		tx_bufs[0].len = num_write;
-		tx.count = 1;
-		rx_bufs[0].buf = rx_tmp;
-		rx_bufs[0].len = num_write + sensor_interface_dev_spi_dummy_reads[dev];
-		rx_bufs[1].buf = read_buf;
-		rx_bufs[1].len = num_read;
-		rx.count = 2;
+	case SENSOR_INTERFACE_SPEC_SPI: {
+		const size_t dummy = sensor_interface_dev_spi_dummy_reads[dev];
+		if (num_write > SPI_PREFIX_MAX - dummy)
+			return -EMSGSIZE;
+		const size_t prefix = num_write + dummy;
+#if !DEBUG && !DEBUG_RATE
+		/* zc_spi starts a new polling exchange at each buffer boundary.
+		 * Keep short register reads in one exchange with the same idle MOSI
+		 * byte as the BL702 backend; drain larger FIFOs directly into the caller. */
+		if (num_write == 1 && write_buf && read_buf && num_read && num_read <= SPI_COALESCE_MAX - prefix) {
+			uint8_t out[SPI_COALESCE_MAX], in[SPI_COALESCE_MAX];
+			size_t total = prefix + num_read;
+			out[0] = *(const uint8_t *)write_buf;
+			memset(out + 1, 0xff, total - 1);
+			struct spi_buf tx_buf = {.buf = out, .len = total};
+			struct spi_buf rx_buf = {.buf = in, .len = total};
+			const struct spi_buf_set tx = {.buffers = &tx_buf, .count = 1};
+			const struct spi_buf_set rx = {.buffers = &rx_buf, .count = 1};
+			int err = spi_transceive_dt(sensor_interface_dev_spi[dev], &tx, &rx);
+			if (!err)
+				memcpy(read_buf, in + prefix, num_read);
+			return err;
+		}
+#endif
+		uint8_t rx_tmp[SPI_PREFIX_MAX];
+		struct spi_buf tx_buf = {.buf = (void *)write_buf, .len = num_write};
+		const struct spi_buf_set tx = {.buffers = &tx_buf, .count = 1};
+		struct spi_buf rx_bufs[] = {
+			{.buf = rx_tmp, .len = prefix},
+			{.buf = read_buf, .len = num_read},
+		};
+		const struct spi_buf_set rx = {.buffers = rx_bufs, .count = 2};
 #if DEBUG
 		LOG_DBG("ssi_write_read: dev=%d, num_write=%zu, num_read=%zu", dev, num_write, num_read);
 		LOG_HEXDUMP_DBG(write_buf, num_write, "ssi_write_read: write_buf");
@@ -390,6 +409,7 @@ static int ssi_write_read_unreported(enum sensor_interface_dev dev, const void *
 #else
 		return spi_transceive_dt(sensor_interface_dev_spi[dev], &tx, &rx);
 #endif
+	}
 	case SENSOR_INTERFACE_SPEC_I2C:
 		return i2c_write_read_dt(sensor_interface_dev_i2c[dev], write_buf, num_write, read_buf, num_read);
 #if CONFIG_SENSOR_USE_MAGNETOMETER
@@ -492,12 +512,12 @@ static int ssi_burst_write_unreported(enum sensor_interface_dev dev, uint8_t sta
 {
 	switch (sensor_interface_dev_spec[dev])
 	{
-	case SENSOR_INTERFACE_SPEC_SPI:
-		tx_bufs[0].buf = &start_addr;
-		tx_bufs[0].len = 1;
-		tx_bufs[1].buf = (void *)buf;
-		tx_bufs[1].len = num_bytes;
-		tx.count = 2;
+	case SENSOR_INTERFACE_SPEC_SPI: {
+		struct spi_buf tx_bufs[] = {
+			{.buf = &start_addr, .len = 1},
+			{.buf = (void *)buf, .len = num_bytes},
+		};
+		const struct spi_buf_set tx = {.buffers = tx_bufs, .count = 2};
 #if DEBUG
 		LOG_DBG("ssi_burst_write: dev=%d, start_addr=0x%02X, num_bytes=%d", dev, start_addr, num_bytes);
 		LOG_HEXDUMP_DBG(&start_addr, 1, "ssi_burst_write: start_addr");
@@ -515,6 +535,7 @@ static int ssi_burst_write_unreported(enum sensor_interface_dev dev, uint8_t sta
 #else
 		return spi_transceive_dt(sensor_interface_dev_spi[dev], &tx, NULL);
 #endif
+	}
 	case SENSOR_INTERFACE_SPEC_I2C:
 		return i2c_burst_write_dt(sensor_interface_dev_i2c[dev], start_addr, buf, num_bytes);
 	default:
