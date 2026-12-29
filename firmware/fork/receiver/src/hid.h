@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 void hid_write_packet_n(const uint8_t *data, uint8_t rssi);
+void hid_write_status(uint8_t data[16], uint8_t rssi, uint32_t *received, uint32_t *lost);
 /* Nonzero subscription generation; false means the FIFO did not accept it. */
 bool hid_write_tracker_event(const uint8_t record[16], uint32_t generation);
 /* Called by the receiver stats worker, outside all tracker locks. */

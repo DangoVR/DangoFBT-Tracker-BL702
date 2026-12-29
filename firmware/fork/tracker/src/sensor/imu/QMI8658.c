@@ -303,7 +303,7 @@ int qmi_fifo_process(uint16_t index, uint8_t *data, float a[3], float g[3])
 	const uint8_t *p = &data[index * PACKET_SIZE];
 	qmi_decode(p, accel_sensitivity, a);
 	qmi_decode(p + 6, gyro_sensitivity, g);
-	return 0;
+	return SENSOR_FIFO_ACCEL | SENSOR_FIFO_GYRO;
 }
 
 void qmi_accel_read(float a[3])

@@ -133,6 +133,12 @@ static const uint16_t tdma_cap_ladder[] = TDMA_CAP_LADDER;
 #define TDMA_SYNC_EXTRAP_MAX_TICKS (10u * 32768u) /* skip frozen-skew extrapolation beyond this PING age */
 #define PING_CLEAN_REACQUIRE_STREAK 8u            /* consecutive dirty PINGs before re-baselining */
 
+/* Only INFO logs and the optional health snapshot consume TPS. Keep liveness
+ * and the independent loss-controller counters in quiet builds. */
+#if ZC_DIAGNOSTICS || defined(CONFIG_TDMA_DIAGNOSTICS)
+#define RX_TPS_STATS 1
+#endif
+
 struct packet_stats {
 	uint32_t total_received;    // Total number of packets received (excluding duplicates)
 	uint32_t normal_packets;    // Number of packets received in normal sequence
@@ -141,13 +147,14 @@ struct packet_stats {
 	uint32_t restart_events;    // Number of restart events
 	uint32_t total_gaps;        // Total number of gaps (estimated packet loss)
 	uint64_t last_packet_time;  // Timestamp of the last received packet
-	// TPS calculation related
+#ifdef RX_TPS_STATS
 	uint64_t last_tps_time;          // Last TPS calculation timestamp
 	uint32_t packets_in_last_second; // Number of packets in the last second
 	uint32_t current_tps;            // Current TPS (packets per second)
-	// Per-status-period counters (filled into status packet data[4]/data[5], reset after each status packet)
-	uint16_t status_received; // Packets received since last status packet
-	uint16_t status_lost;     // Packets lost (gaps) since last status packet
+#endif
+	/* Unreported deltas survive HID backpressure and byte-sized reports. */
+	uint32_t status_received;
+	uint32_t status_lost;
 };
 
 struct tracker_slot {
@@ -1332,11 +1339,11 @@ static void tdma_check_slot(uint8_t tracker_id, uint32_t rx_ticks, int8_t rssi)
 	 * drift, collisions).
 	 */
 	if (!stats->phase_initialized) {
-		stats->phase_ema_q8 = ref_offset << 8;
+		stats->phase_ema_q8 = ref_offset * 256;
 		stats->phase_initialized = true;
 	} else {
 		/* EMA alpha=1/8: converges in ~8 packets (~50ms at 170 TPS) */
-		stats->phase_ema_q8 += (((ref_offset << 8) - stats->phase_ema_q8) + 4) >> 3;
+		stats->phase_ema_q8 += ((ref_offset * 256 - stats->phase_ema_q8) + 4) >> 3;
 	}
 
 	int32_t phase_mean = stats->phase_ema_q8 >> 8;
@@ -1424,6 +1431,31 @@ static inline int esb_find_tracker(uint64_t addr)
 	return -1;
 }
 
+#ifdef RX_TPS_STATS
+/* RX can preempt the monitor and roll the window. Sample the clock only
+ * after taking the same lock, or a stale monitor sample can look overdue. */
+static void packet_stats_update(struct packet_stats *stats, bool received)
+{
+	unsigned int key = irq_lock();
+	bool started = stats->last_tps_time || stats->packets_in_last_second;
+	if (started || received) {
+		uint64_t now = k_uptime_get();
+		if (!started) {
+			stats->last_tps_time = now;
+		} else if (now >= stats->last_tps_time &&
+		           now - stats->last_tps_time >= TPS_CALCULATION_INTERVAL_MS) {
+			stats->current_tps = stats->packets_in_last_second;
+			stats->packets_in_last_second = 0;
+			stats->last_tps_time = now;
+		}
+		if (received) {
+			stats->packets_in_last_second++;
+			stats->last_packet_time = now;
+		}
+	}
+	irq_unlock(key);
+}
+#endif
 
 static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 {
@@ -1436,21 +1468,11 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 		stats->duplicate_packets++;
 		return 4;
 	}
-	uint64_t current_time = k_uptime_get();
-	// Update TPS calculation
-	if (stats->last_tps_time == 0) {
-		stats->last_tps_time = current_time;
-		stats->packets_in_last_second = 0;
-	} else if (current_time - stats->last_tps_time >= TPS_CALCULATION_INTERVAL_MS) {
-		// Calculate TPS and reset counter
-		stats->current_tps = stats->packets_in_last_second;
-		stats->packets_in_last_second = 0;
-		stats->last_tps_time = current_time;
-	}
-
-	// Each packet counts towards TPS calculation
-	stats->packets_in_last_second++;
-	stats->last_packet_time = current_time;
+#ifdef RX_TPS_STATS
+	packet_stats_update(stats, true);
+#else
+	stats->last_packet_time = k_uptime_get();
+#endif
 
 	// First packet, accept directly
 	if (!tracker_slots[tracker_id].sequence_initialized) {
@@ -1549,34 +1571,20 @@ static int check_packet_sequence(uint8_t tracker_id, uint8_t received_seq)
 	return 4;
 }
 
-// Prints statistics for a specific tracker
-// Prints statistics for a single tracker
+#ifdef RX_TPS_STATS
 static void print_tracker_stats(uint8_t tracker_id)
 {
-	struct packet_stats *stats = &tracker_slots[tracker_id].stats;
+	const struct packet_stats *stats = &tracker_slots[tracker_id].stats;
 
 	if (stats->total_received == 0 && stats->duplicate_packets == 0) {
 		return;
 	}
 
-	// Total received packets (including duplicates and out-of-order)
-	uint32_t total_receives = stats->total_received + stats->duplicate_packets + stats->out_of_order;
-
-	// Calculate various rates (using permille to avoid floating-point operations)
-	uint32_t duplicate_rate = 0;
-	uint32_t out_of_order_rate = 0;
-
-	if (total_receives > 0) {
-		duplicate_rate = (stats->duplicate_packets * 1000) / total_receives;
-		out_of_order_rate = (stats->out_of_order * 1000) / total_receives;
-	}
-
-	// Estimate packet loss rate: based on total gaps and received packets
-	uint32_t estimated_sent = stats->total_received + stats->total_gaps;
-	uint32_t estimated_loss_rate = 0;
-	if (estimated_sent > 0) {
-		estimated_loss_rate = (stats->total_gaps * 1000) / estimated_sent;
-	}
+	uint64_t total_receives = (uint64_t)stats->total_received + stats->duplicate_packets + stats->out_of_order;
+	uint64_t estimated_sent = (uint64_t)stats->total_received + stats->total_gaps;
+	uint32_t duplicate_rate = total_receives ? stats->duplicate_packets * 1000ULL / total_receives : 0;
+	uint32_t out_of_order_rate = total_receives ? stats->out_of_order * 1000ULL / total_receives : 0;
+	uint32_t estimated_loss_rate = estimated_sent ? stats->total_gaps * 1000ULL / estimated_sent : 0;
 
 	LOG_INF(
 		"Tracker %d: Recv=%u(+%u dup +%u ooo), Normal=%u, EstLoss=%u.%u%% (%u gaps), "
@@ -1606,6 +1614,7 @@ static void print_tracker_stats_batch(void)
 		}
 	}
 }
+#endif
 
 static void esb_stats_thread(void)
 {
@@ -1641,22 +1650,11 @@ static void esb_stats_thread(void)
 		}
 		next_monitor_time = (int64_t)now + TPS_MONITOR_INTERVAL_MS;
 
-		// Update TPS for each tracker
+#ifdef RX_TPS_STATS
 		for (int i = 0; i < MAX_TRACKERS; i++) {
-			struct packet_stats *stats = &tracker_slots[i].stats;
-			if (stats->last_tps_time == 0) {
-				continue;
-			}
-			if (now - stats->last_tps_time >= TPS_CALCULATION_INTERVAL_MS) {
-				if (stats->packets_in_last_second > 0) {
-					stats->current_tps = stats->packets_in_last_second;
-				} else if (stats->last_packet_time && now - stats->last_packet_time >= TPS_CALCULATION_INTERVAL_MS) {
-					stats->current_tps = 0;
-				}
-				stats->packets_in_last_second = 0;
-				stats->last_tps_time = now;
-			}
+			packet_stats_update(&tracker_slots[i].stats, false);
 		}
+#endif
 
 		// Check if detailed stats should be auto-disabled
 		bool display_expired = false;
@@ -1671,13 +1669,15 @@ static void esb_stats_thread(void)
 			LOG_INF("Detailed stats auto-disabled");
 		}
 
-		// Print total TPS every second (always)
+		// The 1 s policy tick is independent of diagnostic logging.
 		if (now - last_tps_print_time >= TPS_CALCULATION_INTERVAL_MS) {
+#ifdef RX_TPS_STATS
 			uint32_t total_tps = 0;
 			for (int i = 0; i < MAX_TRACKERS; i++) {
 				total_tps += tracker_slots[i].stats.current_tps;
 			}
 			LOG_INF("Total TPS: %u", total_tps);
+#endif
 			last_tps_print_time = now;
 
 			k_mutex_lock(&tracker_store_lock, K_FOREVER);
@@ -1694,6 +1694,7 @@ static void esb_stats_thread(void)
 			k_mutex_unlock(&tracker_store_lock);
 		}
 
+#ifdef RX_TPS_STATS
 		// Print detailed stats only when enabled
 		if (esb_get_stats_detailed_enabled()) {
 			static int64_t last_detailed_log_time = 0;
@@ -1717,6 +1718,7 @@ static void esb_stats_thread(void)
 				last_detailed_log_time = now;
 			}
 		}
+#endif
 		zc_wd_check(ZW_TDMA);
 	}
 }
@@ -2598,6 +2600,16 @@ static void esb_receive_ping(const struct esb_payload *payload, uint32_t event_t
 	tracker_slots[tracker_id].last_pong_queued_counter = counter;
 }
 
+static void forward_tracker_packet(uint8_t data[16], uint8_t rssi)
+{
+	if (data[0] == 3) {
+		struct packet_stats *stats = &tracker_slots[data[1]].stats;
+		hid_write_status(data, rssi, &stats->status_received, &stats->status_lost);
+	} else {
+		hid_write_packet_n(data, rssi);
+	}
+}
+
 static void esb_receive_composite(const struct esb_payload *payload, uint32_t event_ticks)
 {
 	/* Composite packet (type ESB_COMPOSITE_TYPE): variable length.
@@ -2718,18 +2730,7 @@ static void esb_receive_composite(const struct esb_payload *payload, uint32_t ev
 		pkt[1] = tracker_id;
 		memcpy(&pkt[2], &payload->data[pos], MIN(sub_len, 14));
 
-		/* For status packets (type 3), fill packet loss stats */
-		if (sub_type == 3) {
-			struct packet_stats *stats = &tracker_slots[tracker_id].stats;
-			pkt[4] = stats->status_received;
-			pkt[5] = stats->status_lost;
-			pkt[6] = 0;
-			pkt[7] = 0;
-			stats->status_received = 0;
-			stats->status_lost = 0;
-		}
-
-		hid_write_packet_n(pkt, payload->rssi);
+		forward_tracker_packet(pkt, payload->rssi);
 		pos += sub_len;
 	}
 }
@@ -2930,19 +2931,7 @@ static void event_handler(struct esb_evt const *event)
 					);
 				}
 
-				// Forward packet for other cases (normal, potential loss, reboot)
-				// For status packets (type 3), fill in packet loss statistics before forwarding
-				if (rx_payload.data[0] == 3) {
-					struct packet_stats *stats = &tracker_slots[tracker_id].stats;
-					rx_payload.data[4] = stats->status_received;
-					rx_payload.data[5] = stats->status_lost;
-					rx_payload.data[6] = 0; // windows_hit (not implemented)
-					rx_payload.data[7] = 0; // windows_missed (not implemented)
-					stats->status_received = 0;
-					stats->status_lost = 0;
-				}
-				hid_write_packet_n(rx_payload.data,
-								   rx_payload.rssi); // write to hid endpoint
+				forward_tracker_packet(rx_payload.data, rx_payload.rssi);
 			} break;
 			default: {
 				uint8_t pkt_type = rx_payload.data[0];
@@ -4069,8 +4058,8 @@ void esb_print_health_snapshot(void)
 	uint32_t observed_mask = 0;
 	uint32_t recent_mask = 0;
 	uint32_t total_tps = 0;
-	uint32_t total_received = 0;
-	uint32_t total_gaps = 0;
+	uint64_t total_received = 0;
+	uint64_t total_gaps = 0;
 	uint64_t now = k_uptime_get();
 
 	for (uint8_t i = 0; i < MAX_TRACKERS; i++) {
@@ -4092,7 +4081,7 @@ void esb_print_health_snapshot(void)
 		| (desired_mask & ~tdma_active_mask);
 	irq_unlock(membership_key);
 	LOG_INF(
-		"HEALTH TDMA source=data_ping_shadow stored=%u active=%u mask=0x%04x desired=0x%04x recent=0x%04x slot=%u epoch=%u TPS=%u HID=%u recv=%u gaps=%u hid_drop_total=%u cap=%u lvl=%u/%u loss_pm=%u trig=%u rec=%u probe=%u step_ms=%lld",
+		"HEALTH TDMA source=data_ping_shadow stored=%u active=%u mask=0x%04x desired=0x%04x recent=0x%04x slot=%u epoch=%u TPS=%u HID=%u recv=%llu gaps=%llu hid_drop_total=%u cap=%u lvl=%u/%u loss_pm=%u trig=%u rec=%u probe=%u step_ms=%lld",
 		stored_trackers,
 		tdma_dynamic_active_count,
 		(unsigned int)tdma_active_mask,
@@ -4102,8 +4091,8 @@ void esb_print_health_snapshot(void)
 		tdma_config_epoch,
 		total_tps,
 		hid_get_current_tps(),
-		total_received,
-		total_gaps,
+		(unsigned long long)total_received,
+		(unsigned long long)total_gaps,
 		hid_get_total_drop_count(),
 		tdma_cap_ladder[tdma_cap_level],
 		tdma_cap_level,

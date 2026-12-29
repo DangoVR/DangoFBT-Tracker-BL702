@@ -82,7 +82,7 @@ int test_mode_min_send_interval_ms(void)
 {
 	uint16_t tps = test_mode_effective_tps();
 	if (tps == 0) {
-		return 1000; /* normal mode heartbeat */
+		return NORMAL_POSE_HEARTBEAT_MS;
 	}
 #ifdef ZC_BOARD_BL702S
 	/* At 120 TPS an 8 ms heartbeat sampled every 6 ms would publish only

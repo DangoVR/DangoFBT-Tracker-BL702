@@ -5,6 +5,7 @@
 #ifndef SLIMENRF_ICM_HIRES_H
 #define SLIMENRF_ICM_HIRES_H
 
+#include "sensor/sensor.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -23,13 +24,15 @@ static inline int icm_hires_decode(
 	static const uint8_t invalid[6] = {0x80, 0x00, 0x80, 0x00, 0x80, 0x00};
 
 	if ((packet[0] & 0x80) == 0x80 || (packet[0] & 0x7F) == 0x7F) {
-		return 1;
+		return 0;
 	}
 
+	int channels = 0;
 	float a_raw[3] = {0};
 	float g_raw[3] = {0};
 
 	if (memcmp(&packet[1], invalid, sizeof(invalid))) {
+		channels |= SENSOR_FIFO_ACCEL;
 		for (int i = 0; i < 3; i++) {
 			a_raw[i] = (int32_t)((((uint32_t)packet[1 + (i * 2)]) << 24)
 							 | (((uint32_t)packet[2 + (i * 2)]) << 16)
@@ -38,13 +41,14 @@ static inline int icm_hires_decode(
 	}
 
 	if (memcmp(&packet[7], invalid, sizeof(invalid))) {
+		channels |= SENSOR_FIFO_GYRO;
 		for (int i = 0; i < 3; i++) {
 			g_raw[i] = (int32_t)((((uint32_t)packet[7 + (i * 2)]) << 24)
 							 | (((uint32_t)packet[8 + (i * 2)]) << 16)
 							 | (((uint32_t)packet[17 + i] & 0x0F) << 12));
 		}
-	} else if (!memcmp(&packet[1], invalid, sizeof(invalid))) {
-		return 1;
+	} else if (!channels) {
+		return 0;
 	}
 
 	for (int i = 0; i < 3; i++) {
@@ -54,7 +58,7 @@ static inline int icm_hires_decode(
 
 	memcpy(a, a_raw, sizeof(a_raw));
 	memcpy(g, g_raw, sizeof(g_raw));
-	return 0;
+	return channels;
 }
 
 /* DS-000347/DS-000639 packet 4 carries the full 16-bit temperature at 13:14.

@@ -85,6 +85,8 @@ static inline uint32_t path_cycles(void)
 static uint8_t tracker_id, batt, batt_v, sensor_temp, imu_id, mag_id, tracker_status;
 static sensor_data_capture_t latest_pose;
 static volatile bool test_armed;
+static struct info_schedule info;
+static atomic_t info_restart = ATOMIC_INIT(1);
 static bool sensor_ids_set = false; /* true after connection_update_sensor_ids() first called */
 
 
@@ -168,6 +170,7 @@ static void connection_signal_wake(void);
 void connection_request_ping_resync(void)
 {
 	/* Called from ESB event context. The connection thread owns the deadline. */
+	atomic_set(&info_restart, 1);
 	atomic_set(&ping_resync_requested, 1);
 	atomic_set(&ping_server_phase_aligned, 0);
 	ping_aligned_interval_ms = 0;
@@ -228,6 +231,7 @@ void connection_set_id(uint8_t id)
 		(atomic_val_t)(k_uptime_get_32() + ping_phase_ms(PING_INTERVAL_MS))
 	);
 	tdma_init(id);
+	atomic_set(&info_restart, 1);
 }
 
 enum sub_packet_type {
@@ -397,6 +401,7 @@ void connection_update_sensor_ids(int imu, int mag)
 	imu_id = get_server_constant_imu_id(imu);
 	mag_id = get_server_constant_mag_id(mag);
 	sensor_ids_set = true;
+	atomic_set(&info_restart, 1);
 	connection_signal_wake();
 }
 
@@ -1315,9 +1320,7 @@ static uint32_t delay_for(unsigned type, uint32_t now, uint8_t pending)
 	unsigned interval;
 	switch (type) {
 	case SUB_PACKET_INFO:
-		if (!sensor_ids_set) return UINT32_MAX;
-		interval = 100;
-		break;
+		return sensor_ids_set ? info_delay(&info, now) : UINT32_MAX;
 #if (defined(CONFIG_SENSOR_USE_MAGNETOMETER) && CONFIG_SENSOR_USE_MAGNETOMETER)
 	case SUB_PACKET_QUAT_MAG:
 		if (!latest_pose.have_qa || !(pending & SENSOR_STREAM_M)) return UINT32_MAX;
@@ -1351,6 +1354,10 @@ static uint8_t append_record(struct pose_frame *f, unsigned type, const sensor_d
 
 static __attribute__((noinline)) void connection_pose_pass(uint32_t ping_at_ms)
 {
+	if (atomic_get(&info_restart)) {
+		atomic_clear(&info_restart);
+		info.burst = INFO_BURST_COUNT;
+	}
 	uint64_t us = zc_time_us();
 	uint32_t now = us / 1000;
 	/* This byte is a hint only. Sample values and receipts are never read
@@ -1493,7 +1500,9 @@ static __attribute__((noinline)) void connection_pose_pass(uint32_t ping_at_ms)
 #endif
 	for (unsigned i = 0; i < ARRAY_SIZE(optional_order); i++) {
 		unsigned type = optional_order[i];
-		if (records & BIT(type)) last_sent[type] = now;
+		if (!(records & BIT(type))) continue;
+		if (type == SUB_PACKET_INFO) info_sent(&info, now);
+		else last_sent[type] = now;
 	}
 #if ZC_PATH_DIAG
 	if (streams) {
@@ -1621,6 +1630,7 @@ static void connection_thread(void)
 
 		/* Adaptive PING interval based on connection health */
 		if (get_status(SYS_STATUS_CONNECTION_ERROR)) {
+			info.burst = INFO_BURST_COUNT;
 			ping_interval_ms = 1450;
 		} else {
 			ping_interval_ms = PING_INTERVAL_MS;
@@ -1647,11 +1657,13 @@ static void connection_thread(void)
 #endif
 
 		if (!radio_ready) {
+			info.burst = INFO_BURST_COUNT;
 			connection_wait_ms(100);
 			continue;
 		}
 
 		if (esb_channel_search_poll(false)) {
+			info.burst = INFO_BURST_COUNT;
 			connection_wait_ms(5);
 			continue;
 		}

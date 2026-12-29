@@ -99,7 +99,7 @@ static uint64_t extrapolate_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
 	uint32_t mask)
 {
 	uint64_t known_sum = 0;
-	uint64_t known_span_sum = 0;
+	uint32_t known_span_sum = 0, missing_span_sum = 0;
 
 	for (uint8_t i = 0; i < 19; i++)
 	{
@@ -108,7 +108,10 @@ static uint64_t extrapolate_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
 
 		uint64_t val = 0;
 		if (cb(i, &val) == 0)
+		{
+			missing_span_sum += get_interval_span(i);
 			continue;
+		}
 
 		known_sum += val;
 		known_span_sum += get_interval_span(i);
@@ -118,11 +121,15 @@ static uint64_t extrapolate_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
 	if (known_span_sum > 0)
 		rate = known_sum / known_span_sum;
 
-	if (rate == 0)
+	/* Each callback reads NVS. Only consult the other intervals for fallback. */
+	if (rate == 0 && mask)
 	{
-		uint64_t all_sum = 0, all_span = 0;
+		uint64_t all_sum = known_sum;
+		uint32_t all_span = known_span_sum;
 		for (uint8_t i = 0; i < 19; i++)
 		{
+			if (mask & (1U << i))
+				continue;
 			uint64_t val = 0;
 			if (cb(i, &val) == 0)
 				continue;
@@ -136,20 +143,7 @@ static uint64_t extrapolate_runtime(uint64_t (*cb)(uint8_t, uint64_t *),
 	if (rate == 0)
 		return 0;
 
-	uint64_t total = known_sum;
-	for (uint8_t i = 0; i < 19; i++)
-	{
-		if (mask && !(mask & (1U << i)))
-			continue;
-
-		uint64_t val = 0;
-		if (cb(i, &val) > 0)
-			continue;
-
-		total += rate * get_interval_span(i);
-	}
-
-	return total;
+	return known_sum + rate * missing_span_sum;
 }
 
 static uint64_t extrapolate_interval_runtime(uint64_t (*cb)(uint8_t, uint64_t *),

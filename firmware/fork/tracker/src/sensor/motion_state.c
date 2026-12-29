@@ -83,33 +83,45 @@ void sensor_rest_detector_take(struct sensor_rest_detector *state, struct sensor
 	evidence->accel_deviation_squared_m2_s4 = rest_observation_take(&state->accel, &evidence->accel_valid);
 }
 
+struct motion_delta sensor_motion_delta(const float a[4], const float b[4])
+{
+	/* Vector of conj(a)*b keeps sub-milliradian rotations that acos(dot)
+	 * loses in float at a 6ms cadence. Squaring w identifies q and -q. */
+	float x = a[0]*b[1] - a[1]*b[0] - a[2]*b[3] + a[3]*b[2];
+	float y = a[0]*b[2] + a[1]*b[3] - a[2]*b[0] - a[3]*b[1];
+	float z = a[0]*b[3] - a[1]*b[2] + a[2]*b[1] - a[3]*b[0];
+	float w = a[0]*b[0] + a[1]*b[1] + a[2]*b[2] + a[3]*b[3];
+	return (struct motion_delta){.vec2 = x*x + y*y + z*z, .w = w};
+}
+
 #define REST_ENTER_LIN_ACCEL_MS2 0.5f
 #define REST_EXIT_LIN_ACCEL_MS2 1.2f
-#define REST_ENTER_QUAT_RAD (0.60f * (3.14159265358979323846f / 180.0f))
-#define REST_EXIT_QUAT_RAD (1.20f * (3.14159265358979323846f / 180.0f))
+/* tan²(angle/2) = |vec|² / w² for the 0.60° entry and 1.20° exit thresholds. */
+#define REST_ENTER_TAN2 2.7416069e-5f
+#define REST_EXIT_TAN2 1.0967029e-4f
 #define REST_ENTER_ACCEL_DEV_MS2 0.10f
 #define REST_EXIT_ACCEL_DEV_MS2 0.25f
 
 bool sensor_motion_is_quiet(
-	float lin_accel_ms2,
-	float quat_delta_rad,
+	float linear_squared,
+	struct motion_delta delta,
 	const struct sensor_rest_evidence *evidence)
 {
 	return evidence->accel_valid
 		&& evidence->accel_deviation_squared_m2_s4 < REST_ENTER_ACCEL_DEV_MS2 * REST_ENTER_ACCEL_DEV_MS2
-		&& lin_accel_ms2 < REST_ENTER_LIN_ACCEL_MS2
-		&& quat_delta_rad < REST_ENTER_QUAT_RAD;
+		&& linear_squared < REST_ENTER_LIN_ACCEL_MS2 * REST_ENTER_LIN_ACCEL_MS2
+		&& delta.vec2 < REST_ENTER_TAN2 * (delta.w * delta.w);
 }
 
 bool sensor_motion_is_active(
-	float lin_accel_ms2,
-	float quat_delta_rad,
+	float linear_squared,
+	struct motion_delta delta,
 	const struct sensor_rest_evidence *evidence)
 {
 	return (evidence->accel_valid
 			&& evidence->accel_deviation_squared_m2_s4 > REST_EXIT_ACCEL_DEV_MS2 * REST_EXIT_ACCEL_DEV_MS2)
-		|| lin_accel_ms2 > REST_EXIT_LIN_ACCEL_MS2
-		|| quat_delta_rad > REST_EXIT_QUAT_RAD;
+		|| linear_squared > REST_EXIT_LIN_ACCEL_MS2 * REST_EXIT_LIN_ACCEL_MS2
+		|| delta.vec2 > REST_EXIT_TAN2 * (delta.w * delta.w);
 }
 
 bool sensor_activity_score_update(

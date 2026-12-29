@@ -397,9 +397,9 @@ void sensor_calibration_persist_pending(void)
 		k_mutex_unlock(&persistence_lock);
 		return;
 	}
-	/* Admission stays closed until persistence completes, so this transaction
-	 * remains immutable while the spinlock is released for flash operations. */
-	sensor_imu_calibration_t next = pending.coefficients;
+	/* pending.persist blocks replacements and persistence_lock excludes
+	 * reset-all, so flash can read the coefficients in place without the spinlock. */
+	const sensor_imu_calibration_t *next = &pending.coefficients;
 	bool bias = pending.bias;
 	bool matrix = pending.matrix;
 	bool persist_gyro = pending.persist_gyro;
@@ -407,16 +407,10 @@ void sensor_calibration_persist_pending(void)
 	k_spin_unlock(&coefficient_lock, key);
 	sys_warm_transaction_begin();
 	int err = 0;
-	if (bias) {
-		if (persist_gyro) {
-			int gyro_err = sys_write(MAIN_GYRO_BIAS_ID, &retained->gyroBias, next.gyro_bias, sizeof(next.gyro_bias));
-			if (gyro_err < 0) {
-				err = gyro_err;
-			}
-		}
-	}
-	if (matrix) {
-		err = sys_write(MAIN_ACC_6_BIAS_ID, &retained->accBAinv, next.accel_matrix, sizeof(next.accel_matrix));
+	if (bias && persist_gyro) {
+		err = sys_write(MAIN_GYRO_BIAS_ID, &retained->gyroBias, next->gyro_bias, sizeof(next->gyro_bias));
+	} else if (matrix) {
+		err = sys_write(MAIN_ACC_6_BIAS_ID, &retained->accBAinv, next->accel_matrix, sizeof(next->accel_matrix));
 	}
 	retained_update();
 	if (err < 0) {

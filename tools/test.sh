@@ -10,17 +10,25 @@ run_c() {
     cc -std=c11 -O2 -Ifirmware/platform/include "$@" -lm -o "$tmp/test"
     "$tmp/test"
 }
-for name in device_address duration vqf_mul listener link prx_watch radio_slot pose_slot uf2_tap button_off watchdog; do
+for name in device_address duration vqf_mul listener link prx_watch radio_slot uf2_tap button_off watchdog; do
     run_c "firmware/tests/${name}_test.c"
 done
 run_c firmware/tests/watchdog_test.c -DZC_WD_TRACKER
 run_c firmware/boot2/tests/uf2_test.c -Ifirmware/boot2 firmware/boot2/uf2.c
 sh firmware/tests/pcb2_fem_test.sh
 # These tests provide host replacements for the RTOS primitives.
-mkdir -p "$tmp/zephyr/sys" "$tmp/system"
-for header in globals.h system/watchdog.h util.h zephyr/kernel.h zephyr/spinlock.h zephyr/sys/atomic.h; do
+mkdir -p "$tmp/zephyr/sys" "$tmp/system" "$tmp/sensor"
+for header in globals.h sensor/sensor.h system/system.h system/watchdog.h util.h zephyr/kernel.h zephyr/spinlock.h zephyr/sys/atomic.h; do
     : > "$tmp/$header"
 done
+tracker=firmware/fork/tracker/src
+run_c firmware/tests/cal_pose_test.c -I"$tmp" -I"$tracker"
+run_c firmware/tests/lsm6dsv_test.c -Ifirmware/platform/include/tracker -Ifirmware/zcompat/include -I"$tracker"
+run_c firmware/tests/hid_test.c -Ifirmware/zcompat/include -Ifirmware/platform/include/receiver
+python3 firmware/tests/rx_stats_test.py
+python3 firmware/tests/tracker_paths_test.py
+run_c firmware/tests/pose_slot_test.c -I"$tmp" "$tracker/util.c"
+run_c firmware/tests/motion_state_test.c -I"$tracker" -I"$tmp" "$tracker/sensor/motion_state.c" "$tracker/util.c"
 run_c firmware/tests/power_request_test.c -I"$tmp" -DZC_BOARD_BL702S
 run_c firmware/tests/power_request_test.c -I"$tmp"
 run_c firmware/tests/receiver_status_test.c -I"$tmp"

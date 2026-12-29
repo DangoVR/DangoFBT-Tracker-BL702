@@ -15,6 +15,9 @@
  * Powering off or rebooting clears the flag (it is not retained).
  */
 
+/* Keep idle trackers visible within a one-second receiver broadcast scan. */
+#define NORMAL_POSE_HEARTBEAT_MS 500
+
 /* Built-in default test rate interval: 10 ms = 100 TPS. */
 #define TEST_MODE_MIN_SEND_INTERVAL_MS 10
 

@@ -39,7 +39,10 @@ snapshot means the sensor task published since the preceding launch. It
 can still contain the same orientation or the previous acceleration sample.
 At high test rates the sensor publishes every active loop so an 8 ms
 heartbeat cannot round up to two 6 ms loops. Outside test mode the usual
-motion thresholds and one-second heartbeat apply. Check delivery separately
+motion thresholds and a 500 ms pose heartbeat apply. This keeps stationary
+trackers visible during the receiver’s one-second broadcast scan. Board and
+sensor INFO records use a 1 s interval after five reports at 150 ms intervals
+on startup, sensor ID changes and link recovery. Check delivery separately
 on the receiver or [passive listener](../listener/README.md).
 
 ### BL702S button power

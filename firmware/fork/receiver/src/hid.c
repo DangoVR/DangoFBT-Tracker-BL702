@@ -81,7 +81,9 @@ static bool hid_fifo_is_priority(uint8_t type)
 	return type == RCV_HID_TYPE_CMD_ACK || (type >= 0xF0 && type <= 0xF7);
 }
 
-static bool hid_fifo_try_push(const uint8_t data[16], bool priority, uint32_t generation)
+static void hid_apply_rssi(uint8_t data[16], uint8_t rssi);
+
+static bool hid_fifo_try_push(const uint8_t data[16], bool priority, uint32_t generation, const uint8_t *rssi)
 {
 	uint32_t pos;
 
@@ -108,6 +110,10 @@ static bool hid_fifo_try_push(const uint8_t data[16], bool priority, uint32_t ge
 	 * means slot is ready. Never spin here — producers include ESB EVENT IRQ.
 	 */
 	memcpy(slot->data, data, sizeof(slot->data));
+	/* Update only admitted packets, in the private slot before publication. */
+	if (rssi) {
+		hid_apply_rssi(slot->data, *rssi);
+	}
 	slot->subscription_generation = generation;
 	atomic_set(&slot->seq, (atomic_val_t)(pos + 1));
 	return true;
@@ -175,8 +181,11 @@ struct tracker_report ep_report_buffer[HID_EP_REPORT_COUNT] __aligned(sizeof(voi
 struct rssi_ema_state {
 	int16_t ema_value;    // EMA值，使用int16避免溢出（实际值 * 256）
 	bool initialized;     // 是否已初始化
+	uint32_t last_update_ms;
 };
 
+/* Feed the EMA at up to 10 Hz between sparse reports with an RSSI slot. */
+#define RSSI_EMA_NON_SLOT_INTERVAL_MS 100U
 static struct rssi_ema_state rssi_states[MAX_TRACKERS] = {0};
 
 struct hid_stats_state {
@@ -303,9 +312,9 @@ static uint32_t hid_stats_snapshot(bool *had_activity)
 	return current_tps;
 }
 
+/* Detailed logging can be off for more than 65535 drops. */
 static uint32_t dropped_reports = 0;
-static uint16_t max_dropped_reports = 0;
-/* Per-tracker drop counters; printed from logging thread when detailed stats on. */
+static uint32_t max_dropped_reports = 0;
 static uint32_t tracker_drops[MAX_TRACKERS] = {0};
 static uint32_t total_dropped_reports = 0;
 static uint32_t total_tracker_drops[MAX_TRACKERS] = {0};
@@ -417,15 +426,23 @@ void hid_maintenance(void)
 	bool had_activity = false;
 	uint32_t current_tps = hid_stats_snapshot(&had_activity);
 
-	if (dropped_reports)
-		LOG_INF("Dropped reports: %u (max: %u)", dropped_reports, max_dropped_reports);
+	/* The ESB stats worker is the sole reader. A drop during logging
+	 * belongs to the next interval, including its per-tracker count. */
+	static uint32_t logged_tracker_drops[MAX_TRACKERS];
+	unsigned int key = irq_lock();
+	uint32_t drops = dropped_reports;
+	uint32_t peak = max_dropped_reports;
 	dropped_reports = 0;
 	max_dropped_reports = 0;
+	memcpy(logged_tracker_drops, tracker_drops, sizeof(tracker_drops));
+	memset(tracker_drops, 0, sizeof(tracker_drops));
+	irq_unlock(key);
 
+	if (drops)
+		LOG_INF("Dropped reports: %u (max: %u)", drops, peak);
 	for (int i = 0; i < MAX_TRACKERS; i++) {
-		if (tracker_drops[i]) {
-			LOG_INF("HID drops trk %u: %u", i, tracker_drops[i]);
-			tracker_drops[i] = 0;
+		if (logged_tracker_drops[i]) {
+			LOG_INF("HID drops trk %u: %u", i, logged_tracker_drops[i]);
 		}
 	}
 
@@ -445,14 +462,8 @@ uint32_t hid_get_current_tps(void)
 // RSSI指数加权移动平均滤波函数
 // 使用EMA算法: EMA(n) = alpha * X(n) + (1 - alpha) * EMA(n-1)
 // 为避免浮点运算，使用定点数: alpha = RSSI_EMA_ALPHA / 256
-static uint8_t rssi_smooth_update(uint8_t tracker_id, int8_t new_rssi)
+static uint8_t rssi_smooth_update(struct rssi_ema_state *state, int8_t new_rssi)
 {
-	if (tracker_id >= MAX_TRACKERS) {
-		return (uint8_t)new_rssi;
-	}
-
-	struct rssi_ema_state *state = &rssi_states[tracker_id];
-
 	// 首次初始化，直接使用当前值
 	if (!state->initialized) {
 		state->ema_value = (int16_t)new_rssi * 256;  // Q8 fixed point
@@ -477,8 +488,7 @@ static uint8_t rssi_smooth_update(uint8_t tracker_id, int8_t new_rssi)
 void hid_reset_rssi_smooth(uint8_t tracker_id)
 {
 	if (tracker_id < MAX_TRACKERS) {
-		rssi_states[tracker_id].initialized = false;
-		rssi_states[tracker_id].ema_value = 0;
+		rssi_states[tracker_id] = (struct rssi_ema_state){0};
 	}
 }
 
@@ -778,27 +788,34 @@ static bool hid_type_byte1_is_tracker_id(uint8_t type)
 	return type != RCV_HID_TYPE_CMD_ACK && type != RCV_HID_TYPE_CMD;
 }
 
-/* Types that reserve byte[15] for RSSI (not full-quat or OTA payloads). */
-static bool hid_type_has_rssi_slot(uint8_t type)
+/* Only the ESB event task produces tracker stream records. Roster changes
+ * reset the EMA under irq_lock, which excludes that task on BL702. */
+static void hid_apply_rssi(uint8_t data[16], uint8_t rssi)
 {
-	if (type == 1 || type == 4) {
-		return false;
+	uint8_t type = data[0];
+	if (!hid_type_byte1_is_tracker_id(type) || (type >= 0xF0 && type <= 0xF7)) {
+		return;
 	}
-	if (type >= 0xF0 && type <= 0xF7) {
-		return false;
+
+	bool has_slot = type != 1 && type != 4;
+	if (data[1] < MAX_TRACKERS) {
+		struct rssi_ema_state *state = &rssi_states[data[1]];
+		uint32_t now = k_uptime_get_32();
+		if (!has_slot && state->initialized && now - state->last_update_ms < RSSI_EMA_NON_SLOT_INTERVAL_MS) {
+			return;
+		}
+		state->last_update_ms = now;
+		rssi = rssi_smooth_update(state, (int8_t)rssi);
 	}
-	return hid_type_byte1_is_tracker_id(type);
+	if (has_slot) {
+		data[15] = rssi;
+	}
 }
 
-static bool hid_enqueue_packet(const uint8_t data[16], uint32_t generation)
+static void hid_record_drop(const uint8_t data[16])
 {
-	if (hid_fifo_try_push(data, hid_fifo_is_priority(data[0]), generation)) {
-		/* Schedule, not reschedule: continuous producers cannot postpone TX. */
-		k_work_schedule(&report_send, REPORT_PERIOD);
-		return true;
-	}
-
-	/* Count only; producers may run in the radio IRQ. */
+	/* Serialize producers with one another and the interval snapshot. */
+	unsigned int key = irq_lock();
 	total_dropped_reports++;
 	dropped_reports++;
 	if (dropped_reports > max_dropped_reports) {
@@ -811,6 +828,42 @@ static bool hid_enqueue_packet(const uint8_t data[16], uint32_t generation)
 			total_tracker_drops[tracker_id]++;
 		}
 	}
+	irq_unlock(key);
+}
+
+void hid_write_status(uint8_t data[16], uint8_t rssi, uint32_t *received, uint32_t *lost)
+{
+	/* Two records cover 500 TPS; a third lets a delayed status catch up.
+	 * Keep refused deltas for the next status and sample RSSI only once. */
+	if (data[1] >= MAX_TRACKERS) return;
+	unsigned key = irq_lock();
+	unsigned n = 0;
+	data[6] = data[7] = 0;
+	do {
+		data[4] = *received > UINT8_MAX ? UINT8_MAX : *received;
+		data[5] = *lost > UINT8_MAX ? UINT8_MAX : *lost;
+		if (!hid_fifo_try_push(data, false, 0, n ? NULL : &rssi)) {
+			hid_record_drop(data);
+			break;
+		}
+		*received -= data[4];
+		*lost -= data[5];
+		data[15] = (uint8_t)(rssi_states[data[1]].ema_value >> 8);
+		n++;
+	} while (n < 3 && (*received || *lost));
+	irq_unlock(key);
+	if (n) k_work_schedule(&report_send, REPORT_PERIOD);
+}
+
+static bool hid_enqueue_packet(const uint8_t data[16], uint32_t generation, const uint8_t *rssi)
+{
+	if (hid_fifo_try_push(data, hid_fifo_is_priority(data[0]), generation, rssi)) {
+		/* Schedule, not reschedule: continuous producers cannot postpone TX. */
+		k_work_schedule(&report_send, REPORT_PERIOD);
+		return true;
+	}
+
+	hid_record_drop(data);
 	return false;
 }
 
@@ -820,13 +873,11 @@ bool hid_write_tracker_event(const uint8_t record[16], uint32_t generation)
 		return false;
 	}
 	/* Type 251 already has priority and no RSSI slot: preserve all 16 bytes. */
-	return hid_enqueue_packet(record, generation);
+	return hid_enqueue_packet(record, generation, NULL);
 }
 
 void hid_write_packet_n(const uint8_t *data, uint8_t rssi)
 {
-	uint8_t pkt[16];
-
 	// Drop packets with all-zero quaternion (type 1 and 4: quat in bytes 2-9).
 	if (data[0] == 1 || data[0] == 4) {
 		if ((data[2] | data[3] | data[4] | data[5] |
@@ -835,15 +886,5 @@ void hid_write_packet_n(const uint8_t *data, uint8_t rssi)
 		}
 	}
 
-	memcpy(pkt, data, sizeof(pkt));
-	if (hid_type_has_rssi_slot(data[0])) {
-		uint8_t tracker_id = data[1];
-		if (tracker_id < MAX_TRACKERS) {
-			pkt[15] = rssi_smooth_update(tracker_id, (int8_t)rssi);
-		} else {
-			pkt[15] = rssi;
-		}
-	}
-
-	(void)hid_enqueue_packet(pkt, 0);
+	(void)hid_enqueue_packet(data, 0, &rssi);
 }

@@ -29,7 +29,7 @@ bool sensor_raw_collection_begin_frame(bool *dc_active);
 void sensor_raw_collection_send_metadata(const struct sensor_raw_collection_config *config);
 
 /* Call before calibration mutates the FIFO vectors, including while inactive.
- * Zero vectors represent absent FIFO tags. No input vector is modified. */
-void sensor_raw_collection_on_sample(const float raw_a[3], const float raw_g[3], float temp_c, bool active);
+ * The channel mask distinguishes zero vectors from absent tags. */
+void sensor_raw_collection_on_sample(const float raw_a[3], const float raw_g[3], int channels, float temp_c, bool active);
 
 #endif
